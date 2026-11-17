@@ -679,9 +679,29 @@ static void r36sLm2Packet(const QByteArray &p)
 
 // R36S: AEM UEGO serial (X-Series 30-0300/0310/0333/0334, legacy 30-4110): 9600 8N1, "14.7\r\n".
 // The gauge sends what it displays (AFR on the gasoline scale, or lambda). Under 3.0 = lambda.
+// The legacy 30-4110 sends AFR only, about 40 lines a second. Through the Tactrix AUX some lines
+// arrive garbled ("14*5", "1\x14.5") and some still read as a wrong number (4.5, 10.5, 2.1), so:
+//   - only lines shaped like "14.7" / "0.85" are used, the rest are skipped
+//   - the value shown is the median of the last 5 good ones (one or two bad readings never show)
+//   - -- only after 1.5 s without a good value
 static QByteArray r36sAemBuffer;
 static QElapsedTimer r36sAemLastLine;
- 
+static double r36sAemHist[5];
+static int r36sAemCount = 0;
+
+// One AEM line: 1-2 digits, '.', 1-3 digits, 0.5 to 25. Anything else is a garbled line.
+static bool r36sAemParse(const QByteArray &line, double &v)
+{
+    int dot = line.indexOf('.');
+    if (dot < 1 || dot > 2 || dot == line.size() - 1 || line.size() > 6)
+        return false;
+    for (int i = 0; i < line.size(); i++)
+        if (i != dot && (line.at(i) < '0' || line.at(i) > '9'))
+            return false;
+    v = line.toDouble();
+    return v >= 0.5 && v <= 25.0;
+}
+
 static void r36sAemFeed(FileActions::LogValuesStructure *lv, const QByteArray &data)
 {
     r36sAemBuffer.append(data);
@@ -690,25 +710,34 @@ static void r36sAemFeed(FileActions::LogValuesStructure *lv, const QByteArray &d
     {
         QByteArray line = r36sAemBuffer.left(nl).trimmed();   // trimmed() drops the \r
         r36sAemBuffer.remove(0, nl + 1);
-        if (line.isEmpty())
+        double v = 0;
+        if (!r36sAemParse(line, v))                           // garbled line or gauge text: skip it
             continue;
-        r36sAemLastLine.start();
-        bool ok = false;
-        double v = line.toDouble(&ok);
-        if (!ok || v <= 0.0)                                   // error text from the gauge
+        if (!r36sAemLastLine.isValid() || r36sAemLastLine.elapsed() > 1500)
+            r36sAemCount = 0;                                 // fresh start after a gap
+        r36sAemLastLine.start();                              // time of the last GOOD value
+        for (int k = 0; k < 4; k++)
+            r36sAemHist[k] = r36sAemHist[k + 1];
+        r36sAemHist[4] = v;
+        if (++r36sAemCount < 5)
+            continue;                                         // need 5 values for the median
+        double s[5];                                          // median of 5 (small insertion sort)
+        for (int k = 0; k < 5; k++)
         {
-            r36sJackSet(lv, "AEM_AFR", 0, 0, false);
-            r36sJackSet(lv, "AEM_LAMBDA", 0, 0, false);
-            continue;
+            double x = r36sAemHist[k];
+            int m = k;
+            while (m > 0 && s[m - 1] > x) { s[m] = s[m - 1]; m--; }
+            s[m] = x;
         }
-        double lambda = (v < 3.0) ? v : v / 14.7;
+        double med = s[2];
+        double lambda = (med < 3.0) ? med : med / 14.7;
         r36sJackSet(lv, "AEM_LAMBDA", lambda, 3, true);
         r36sJackSet(lv, "AEM_AFR", lambda * 14.7, 2, true);
     }
     if (r36sAemBuffer.size() > 256) r36sAemBuffer.clear();     // no line endings = wrong baud/wiring
     if (r36sAemLastLine.isValid() && r36sAemLastLine.elapsed() > 1500)
     {
-        r36sJackSet(lv, "AEM_AFR", 0, 0, false);               // AEM stopped sending
+        r36sJackSet(lv, "AEM_AFR", 0, 0, false);               // no good value for 1.5 s
         r36sJackSet(lv, "AEM_LAMBDA", 0, 0, false);
     }
 }
@@ -2773,7 +2802,8 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
                    (aux ? "Ring = AEM blue, sleeve = AEM black ground, tip not used. Meter blue to ground first: "
                           "negative or 0 V idle is OK, a steady +5 V is not. "
                         : "Through an RS-232 serial-to-USB adapter. ") +
-                   "Set the gauge to lambda. Values: Wideband Lambda / AFR (AEM). Not yet tested.";
+                    "X-Series: set the gauge to lambda. Legacy 30-4110 sends AFR (lambda = AFR / 14.7). "
+                   "Values: Wideband Lambda / AFR (AEM).";
         if (d == "lm2")
             return QString("Innovate MTS at 19200") + (aux ? " (Innovate serial cable to the Tactrix AUX). "
                                                            : " (Innovate serial cable through a serial-to-USB adapter). ") +
