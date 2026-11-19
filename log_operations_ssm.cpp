@@ -4531,7 +4531,150 @@ static bool r36sKeyboardText(QWidget *parent, const QString &title, QString &tex
 }
 // ===== end R36S on-screen keyboard =====
  
+// ===== R36S: Save calibration as (name: ECU ID _ revision _ date _ time) =====
+// Called from MainWindow::save_calibration_file_as() instead of the file dialog.
+//     E2VG221D_V6_2026-11-19_14h07.bin
+// ECU ID and revision can be typed with the on-screen keyboard; the revision starts at the
+// next free V number for that ID in the folder; the date / time is always now (no seconds).
+// Browse... (PC) opens the normal file dialog. Returns the full path, or "" on Cancel.
  
+#include <QFileDialog>
+ 
+// "E2VG221D_V6_..." -> 6 ; anything else -> 0
+static int r36sCalRevisionOf(const QString &file, const QString &id)
+{
+    static const QRegularExpression re("^(.+?)_V(\\d+)_", QRegularExpression::CaseInsensitiveOption);
+    QRegularExpressionMatch m = re.match(file);
+    if (!m.hasMatch() || m.captured(1).compare(id, Qt::CaseInsensitive) != 0)
+        return 0;
+    return m.captured(2).toInt();
+}
+ 
+// Letters a file name can hold (no / \ : * ? " < > |, spaces become -)
+static QString r36sCalCleanPart(QString s)
+{
+    s = s.trimmed();
+    s.replace(' ', '-').replace('_', '-');
+    static const QRegularExpression bad("[/\\\\:*?\"<>|]");
+    s.remove(bad);
+    return s;
+}
+ 
+QString r36sSaveCalibrationName(QWidget *parent, const QString &dir, const QString &romId, const QString &currentName)
+{
+    // ECU ID: the ROM's ID, else the first part of the current file name
+    QString id = r36sCalCleanPart(romId);
+    if (id.isEmpty())
+        id = r36sCalCleanPart(QFileInfo(currentName).completeBaseName().section('_', 0, 0));
+    if (id.isEmpty())
+        id = "ROM";
+    // Revision: one more than the highest V number for this ID (in the folder or the open file)
+    auto nextRevision = [&dir](const QString &forId, const QString &current) {
+        int top = r36sCalRevisionOf(QFileInfo(current).fileName(), forId);
+        for (const QString &f : QDir(dir).entryList(QStringList() << "*.bin", QDir::Files))
+            top = qMax(top, r36sCalRevisionOf(f, forId));
+        return QString("V%1").arg(top + 1);
+    };
+ 
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Save calibration as");
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QFormLayout *form = new QFormLayout;
+    QLabel *folder = new QLabel(QDir(dir).absolutePath());
+    folder->setWordWrap(true);
+    QLineEdit *idEdit = new QLineEdit(id);
+    QPushButton *idKeys = new QPushButton("Keyboard...");
+    QHBoxLayout *idRow = new QHBoxLayout;
+    idRow->addWidget(idEdit, 1);
+    idRow->addWidget(idKeys);
+    QLineEdit *revEdit = new QLineEdit(nextRevision(id, currentName));
+    QPushButton *revDown = new QPushButton("-");
+    QPushButton *revUp = new QPushButton("+");
+    QPushButton *revKeys = new QPushButton("Keyboard...");
+    revDown->setMaximumWidth(36);
+    revUp->setMaximumWidth(36);
+    QHBoxLayout *revRow = new QHBoxLayout;
+    revRow->addWidget(revEdit, 1);
+    revRow->addWidget(revDown);
+    revRow->addWidget(revUp);
+    revRow->addWidget(revKeys);
+    QLabel *when = new QLabel;
+    QLabel *preview = new QLabel;
+    QFont bold = preview->font();
+    bold.setBold(true);
+    preview->setFont(bold);
+    preview->setWordWrap(true);
+    form->addRow("Folder", folder);
+    form->addRow("ECU ID", idRow);
+    form->addRow("Revision", revRow);
+    form->addRow("Date / time", when);
+    form->addRow("Saves as", preview);
+    lay->addLayout(form);
+    QLabel *keys = new QLabel("Y (Enter) = Save    B (Esc) = Cancel    L1 / R1 = next / previous    "
+                              "Select (Space) = press the highlighted button");
+    keys->setWordWrap(true);
+    lay->addWidget(keys);
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    lay->addWidget(buttons);
+    for (QPushButton *b : { idKeys, revDown, revUp, revKeys })
+        b->setAutoDefault(false);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+ 
+    auto stamp = []() { return QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm"); };
+    auto name = [=]() {
+        QString i = r36sCalCleanPart(idEdit->text()), r = r36sCalCleanPart(revEdit->text());
+        return (i.isEmpty() ? QString("ROM") : i) + (r.isEmpty() ? QString() : "_" + r) + "_" + stamp() + ".bin";
+    };
+    auto update = [=]() {
+        when->setText(stamp() + "   (now, when you press Save)");
+        preview->setText(name());
+        buttons->button(QDialogButtonBox::Save)->setEnabled(!r36sCalCleanPart(idEdit->text()).isEmpty());
+    };
+    QObject::connect(idEdit, &QLineEdit::textChanged, &dlg, update);
+    QObject::connect(revEdit, &QLineEdit::textChanged, &dlg, update);
+    QTimer *tick = new QTimer(&dlg);               // keeps the shown time current
+    tick->start(10000);
+    QObject::connect(tick, &QTimer::timeout, &dlg, update);
+    QObject::connect(idKeys, &QPushButton::clicked, &dlg, [=]() {
+        QString t = idEdit->text();
+        if (r36sKeyboardText(idEdit, "ECU ID", t)) idEdit->setText(t);
+    });
+    QObject::connect(revKeys, &QPushButton::clicked, &dlg, [=]() {
+        QString t = revEdit->text();
+        if (r36sKeyboardText(revEdit, "Revision", t)) revEdit->setText(t);
+    });
+    // - / + step the number in the revision (V6 -> V7; "V6-E85" -> "V7-E85")
+    auto stepRev = [revEdit](int by) {
+        QString t = revEdit->text();
+        static const QRegularExpression num("\\d+");
+        QRegularExpressionMatch m = num.match(t);
+        if (!m.hasMatch()) { revEdit->setText(t.isEmpty() ? "V1" : t + "1"); return; }
+        int n = qMax(0, m.captured(0).toInt() + by);
+        revEdit->setText(t.left(m.capturedStart(0)) + QString::number(n) + t.mid(m.capturedEnd(0)));
+    };
+    QObject::connect(revDown, &QPushButton::clicked, &dlg, [=]() { stepRev(-1); });
+    QObject::connect(revUp, &QPushButton::clicked, &dlg, [=]() { stepRev(1); });
+    update();
+    revEdit->setFocus();
+    revEdit->selectAll();
+ 
+    for (;;)
+    {
+        if (dlg.exec() != QDialog::Accepted)
+            return QString();
+        QString path = QDir(dir).filePath(name());
+        if (!QFile::exists(path))
+            return path;
+        QMessageBox q(QMessageBox::Question, "Save calibration as",
+                      QFileInfo(path).fileName() + " is already there.\nReplace it?\n\nY (Enter) = Yes    B (Esc) = No",
+                      QMessageBox::Yes | QMessageBox::No, parent);
+        q.setDefaultButton(QMessageBox::Yes);
+        if (q.exec() == QMessageBox::Yes)
+            return path;
+    }
+}
+// ===== end R36S Save calibration as =====
 
 // Edit one math line (Name | formula | unit). names = values it can use.
 // test(formula, ok) = the result line shown under the formula. taken = names it can't have.
@@ -5266,6 +5409,7 @@ protected:
         }
         else if (enter)                           openPicker();
         else if (key == Qt::Key_Space)            openLogList();
+        else if (key == Qt::Key_S || key == Qt::Key_M) openMath();   // R36S: FN+A = S
         else if (key == Qt::Key_V || (key == Qt::Key_H && (e->modifiers() & Qt::ControlModifier)))
             openViewValues();                                         // R36S: FN+X = Ctrl+H    
         else if (key == Qt::Key_Plus || key == Qt::Key_Equal || key == Qt::Key_PageUp)

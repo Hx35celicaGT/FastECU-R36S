@@ -1743,6 +1743,8 @@ void MainWindow::save_calibration_file()
     ecuCalDef[rom_number]->FullRomData = fullRomDataTmp;
 }
 
+    QString r36sSaveCalibrationName(QWidget *parent, const QString &dir, const QString &romId, const QString &currentName);   // R36S (log_operations_ssm.cpp)
+
 void MainWindow::save_calibration_file_as()
 {
     if (ecuCalDefIndex == 0){
@@ -1787,7 +1789,8 @@ void MainWindow::save_calibration_file_as()
         saveDialog.setDefaultSuffix("bin");
         emit LOG_D("Save as: Check if OEM ECU file", true, true);
 
-        filename = QFileDialog::getSaveFileName(this, tr("Save calibration file"), configValues->calibration_files_directory + filename, tr("Calibration file (*.bin)"));
+        // R36S: own Save as window (ECU ID _ revision _ date _ time, on-screen keyboard; Browse... on the PC)
+        filename = r36sSaveCalibrationName(this, configValues->calibration_files_directory, ecuCalDef[rom_number]->RomId, filename);
 
         if (filename.isEmpty()){
             //ecuCalDef[rom_number]->FileName = "No name.bin";
