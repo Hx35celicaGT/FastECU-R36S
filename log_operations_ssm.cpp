@@ -4405,6 +4405,134 @@ static QString r36sMathCleanName(QString n)
     return n.simplified();
 }
  
+
+// ===== R36S: on-screen keyboard (D-pad typing) =====
+// A small keyboard for typing a name with the D-pad (the Arch R menu's keyboard can't be used
+// from FastECU). D-pad = move, Y (Enter) / Select (Space) / A (click) = press the key,
+// B (Esc) = cancel. Shift = capital for the next letter. Del = remove the last letter.
+class R36SKeyboard : public QWidget
+{
+public:
+    std::function<void(const QString &)> onKey;   // a character, or "Shift" / "Space" / "Del" / "Done"
+    bool shift = false;
+    explicit R36SKeyboard(QWidget *parent) : QWidget(parent)
+    {
+        setFocusPolicy(Qt::StrongFocus);
+        setMinimumSize(420, 200);
+        const char *rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl#", "zxcvbnm./%" };
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < 10; c++)
+                keys << Key{ QString(QChar(rows[r][c])), r, c, 1 };
+        keys << Key{ "Shift", 4, 0, 2 } << Key{ "Space", 4, 2, 4 } << Key{ "Del", 4, 6, 2 } << Key{ "Done", 4, 8, 2 };
+    }
+protected:
+    struct Key { QString text; int row, col, width; };
+    QList<Key> keys;
+    int at = 10;                                  // starts on "q"
+ 
+    QRect keyRect(const Key &k) const
+    {
+        double w = width() / 10.0, h = height() / 5.0;
+        return QRect(int(k.col * w) + 2, int(k.row * h) + 2, int(k.width * w) - 4, int(h) - 4);
+    }
+    QString shown(const Key &k) const { return k.text.size() == 1 && shift ? k.text.toUpper() : k.text; }
+ 
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        for (int i = 0; i < keys.size(); i++)
+        {
+            QRect r = keyRect(keys.at(i));
+            bool on = i == at;
+            bool lit = keys.at(i).text == "Shift" && shift;
+            p.setPen(palette().mid().color());
+            p.setBrush(on ? palette().highlight() : (lit ? QColor("#cfe3ff") : palette().button()));
+            p.drawRoundedRect(r, 4, 4);
+            p.setPen(on ? palette().highlightedText().color() : palette().buttonText().color());
+            p.drawText(r, Qt::AlignCenter, shown(keys.at(i)));
+        }
+    }
+    // The key in that direction from the current one (by the key's centre)
+    void step(int dr, int dc)
+    {
+        const Key &k = keys.at(at);
+        int row = qBound(0, k.row + dr, 4);
+        double centre = dr ? k.col + k.width / 2.0 : k.col + (dc > 0 ? k.width : -1) + 0.5;
+        if (dc && (centre < 0 || centre > 10))
+            centre = dc > 0 ? 0.5 : 9.5;          // wrap around the row
+        for (int i = 0; i < keys.size(); i++)
+            if (keys.at(i).row == row && centre >= keys.at(i).col && centre < keys.at(i).col + keys.at(i).width)
+            { at = i; break; }
+        update();
+    }
+    void press(int i)
+    {
+        if (i < 0 || i >= keys.size()) return;
+        at = i;
+        QString t = keys.at(i).text;
+        if (t == "Shift") { shift = !shift; update(); return; }
+        if (onKey) onKey(t.size() == 1 ? shown(keys.at(i)) : t);
+        if (t.size() == 1 && shift) shift = false;   // capital for one letter
+        update();
+    }
+    void keyPressEvent(QKeyEvent *e) override
+    {
+        switch (e->key())
+        {
+        case Qt::Key_Left:  step(0, -1); break;
+        case Qt::Key_Right: step(0, 1); break;
+        case Qt::Key_Up:    step(-1, 0); break;
+        case Qt::Key_Down:  step(1, 0); break;
+        case Qt::Key_Return: case Qt::Key_Enter: case Qt::Key_Space: press(at); break;
+        case Qt::Key_Backspace: if (onKey) onKey("Del"); break;
+        default:
+            if (e->text().size() == 1 && e->text().at(0).isPrint() && onKey)   // a real keyboard types too
+                onKey(e->text());
+            else
+                QWidget::keyPressEvent(e);
+        }
+    }
+    void mousePressEvent(QMouseEvent *e) override
+    {
+        for (int i = 0; i < keys.size(); i++)
+            if (keyRect(keys.at(i)).contains(e->pos())) { press(i); return; }
+    }
+};
+ 
+// Type a short text with the on-screen keyboard. Returns false on Cancel (B / Esc).
+static bool r36sKeyboardText(QWidget *parent, const QString &title, QString &text)
+{
+    QDialog dlg(parent);
+    dlg.setWindowTitle(title);
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QLineEdit *edit = new QLineEdit(text);
+    edit->setFocusPolicy(Qt::NoFocus);           // the D-pad stays on the keys
+    lay->addWidget(edit);
+    R36SKeyboard *kb = new R36SKeyboard(&dlg);
+    lay->addWidget(kb, 1);
+    QLabel *keys = new QLabel("D-pad = move   Y (Enter) = press   Del = back   Done = OK   B (Esc) = Cancel");
+    keys->setWordWrap(true);
+    lay->addWidget(keys);
+    kb->onKey = [&](const QString &k) {
+        if (k == "Done") { dlg.accept(); return; }
+        QString t = edit->text();
+        if (k == "Del") t.chop(1);
+        else if (k == "Space") t += ' ';
+        else t += k;
+        edit->setText(t);
+    };
+    kb->setFocus();
+    dlg.resize(560, 300);
+    if (dlg.exec() != QDialog::Accepted)
+        return false;
+    text = edit->text();
+    return true;
+}
+// ===== end R36S on-screen keyboard =====
+ 
+ 
+
 // Edit one math line (Name | formula | unit). names = values it can use.
 // test(formula, ok) = the result line shown under the formula. taken = names it can't have.
 // Returns false on Cancel.
@@ -4456,7 +4584,18 @@ static bool r36sMathEdit(QWidget *parent, QString &line, const QStringList &name
     QLabel *result = new QLabel;
     result->setWordWrap(true);
  
-    form->addRow("Name", name);
+    // R36S: Keyboard... = type the name with the D-pad (starts from the formula name when Name is blank)
+    QPushButton *nameKeys = new QPushButton("Keyboard...");
+    nameKeys->setAutoDefault(false);
+    QHBoxLayout *nameRow = new QHBoxLayout;
+    nameRow->addWidget(name, 1);
+    nameRow->addWidget(nameKeys);
+    QObject::connect(nameKeys, &QPushButton::clicked, &dlg, [=]() {
+        QString t = name->text().isEmpty() ? r36sMathNameFromFormula(formula->text()) : name->text();
+        if (r36sKeyboardText(name, "Name", t))
+            name->setText(t);
+    });
+    form->addRow("Name", nameRow);
     form->addRow("Formula", formula);
     form->addRow("Value", valueRow);
     form->addRow("Sign", signRow);
@@ -4472,9 +4611,23 @@ static bool r36sMathEdit(QWidget *parent, QString &line, const QStringList &name
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
  
+    // Put a value / sign / number where the cursor (the "I") is in the formula, not always at the end.
+    // A cursor inside a [value] is moved to just after it, so a name is never split.
     auto add = [formula](const QString &token) {
-        QString t = formula->text().trimmed();
-        formula->setText(t.isEmpty() ? token : t + " " + token);
+        QString t = formula->text();
+        int at = qBound(0, formula->cursorPosition(), t.size());
+        int open = t.lastIndexOf('[', at - 1), close = t.lastIndexOf(']', at - 1);
+        if (open > close)                                   // inside [ ... ]
+        {
+            int end = t.indexOf(']', at);
+            at = end < 0 ? t.size() : end + 1;
+        }
+        QString left = t.left(at), right = t.mid(at);
+        QString ins = token;
+        if (!left.isEmpty() && !left.endsWith(' ')) ins.prepend(' ');
+        if (!right.isEmpty() && !right.startsWith(' ')) ins.append(' ');
+        formula->setText(left + ins + right);
+        formula->setCursorPosition(left.size() + ins.size());
     };
     QObject::connect(addValue, &QPushButton::clicked, &dlg, [=]() {
         if (valueBox->currentIndex() >= 0) add("[" + valueBox->currentText() + "]");
@@ -4486,8 +4639,12 @@ static bool r36sMathEdit(QWidget *parent, QString &line, const QStringList &name
     });
     for (QPushButton *b : signButtons)
         QObject::connect(b, &QPushButton::clicked, &dlg, [=]() { add(b->property("token").toString()); });
+    // Remove the value / number / sign just left of the cursor
     QObject::connect(removeLast, &QPushButton::clicked, &dlg, [=]() {
-        QString t = formula->text().trimmed();
+        QString all = formula->text();
+        int at = qBound(0, formula->cursorPosition(), all.size());
+        QString t = all.left(at), right = all.mid(at);
+        while (t.endsWith(' ')) t.chop(1);
         if (t.endsWith(']') && t.lastIndexOf('[') >= 0)
             t = t.left(t.lastIndexOf('['));                       // a whole [value]
         else if (!t.isEmpty() && (t.at(t.size() - 1).isDigit() || t.at(t.size() - 1) == '.'))
@@ -4498,8 +4655,13 @@ static bool r36sMathEdit(QWidget *parent, QString &line, const QStringList &name
         }
         else
             t.chop(1);                                            // a sign
-        formula->setText(t.trimmed());
+        while (t.endsWith(' ')) t.chop(1);
+        while (right.startsWith(' ')) right.remove(0, 1);
+        QString joined = t.isEmpty() || right.isEmpty() ? t + right : t + " " + right;
+        formula->setText(joined);
+        formula->setCursorPosition(t.size() + (t.isEmpty() || right.isEmpty() ? 0 : 1));
     });
+
  
     // The result on the open log, and whether OK can be pressed
     auto check = [=]() {
@@ -4725,6 +4887,191 @@ static bool r36sCsvMathWindow(QWidget *parent, const R36SCsvData &d, int row, QS
 }
 // ===== end R36S Math window =====
 
+// ===== R36S: CSV viewer View values (Edit > View values, FN+X) =====
+// Values can be hidden from the CSV viewer's list. They stay in the log, can still be used in
+// math, and come back with Move to View. Saved as  csv_hide = Name  lines in log_setup.txt
+// (the logger ignores those lines). Hidden values are not graphed.
+ 
+// The csv_hide = ... names of log_setup.txt
+static QStringList r36sCsvHiddenNames()
+{
+    QStringList out;
+    QFile f(R36S_FILES_DIR + "log_setup.txt");
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+        return out;
+    while (!f.atEnd())
+    {
+        QString line = QString::fromUtf8(f.readLine()).trimmed();
+        if (line.startsWith('#') || !line.contains('='))
+            continue;
+        if (line.section('=', 0, 0).trimmed().toLower() == "csv_hide")
+            out << line.section('=', 1).trimmed();
+    }
+    return out;
+}
+ 
+// Write the hidden names back to log_setup.txt (at the end); every other line stays as it is
+static bool r36sCsvHiddenSave(const QStringList &hidden)
+{
+    static const QString note = "# CSV viewer: values hidden from the list (Edit > View values)";
+    QString path = R36S_FILES_DIR + "log_setup.txt";
+    QStringList kept;
+    QFile f(path);
+    if (f.open(QIODevice::ReadOnly | QIODevice::Text))
+    {
+        while (!f.atEnd())
+        {
+            QString raw = QString::fromUtf8(f.readLine());
+            while (raw.endsWith('\n') || raw.endsWith('\r'))
+                raw.chop(1);
+            QString t = raw.trimmed();
+            if (t == note)
+                continue;
+            if (!t.startsWith('#') && t.contains('=') && t.section('=', 0, 0).trimmed().toLower() == "csv_hide")
+                continue;
+            kept << raw;
+        }
+        f.close();
+    }
+    while (!kept.isEmpty() && kept.last().trimmed().isEmpty())
+        kept.removeLast();
+    if (!hidden.isEmpty())
+    {
+        kept << "" << note;
+        for (const QString &n : hidden)
+            kept << "csv_hide = " + n;
+    }
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+        return false;
+    QTextStream os(&f);
+    for (const QString &l : kept)
+        os << l << "\n";
+    return true;
+}
+ 
+// The View values window. names = this log's columns (math included). hidden = the saved hidden
+// names (names from other logs are kept). openMath = the Math channels button was pressed.
+// Returns true when OK or Math channels was pressed.
+static bool r36sCsvViewValues(QWidget *parent, const QStringList &names, QStringList &hidden, bool &openMath)
+{
+    openMath = false;
+    QStringList others;                        // hidden names that aren't in this log: kept as they are
+    for (const QString &h : hidden)
+    {
+        bool here = false;
+        for (const QString &n : names)
+            if (n.compare(h, Qt::CaseInsensitive) == 0) { here = true; break; }
+        if (!here) others << h;
+    }
+    QVector<char> inView(names.size(), 1);
+    for (int k = 0; k < names.size(); k++)
+        for (const QString &h : hidden)
+            if (names.at(k).compare(h, Qt::CaseInsensitive) == 0) inView[k] = 0;
+ 
+    QDialog dlg(parent);
+    dlg.setWindowTitle("View values");
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QHBoxLayout *cols = new QHBoxLayout;
+    QVBoxLayout *leftCol = new QVBoxLayout, *midCol = new QVBoxLayout, *rightCol = new QVBoxLayout;
+    QLabel *leftTitle = new QLabel, *rightTitle = new QLabel;
+    QListWidget *left = new QListWidget, *right = new QListWidget;
+    for (QListWidget *l : { left, right })
+        l->setSelectionMode(QAbstractItemView::MultiSelection);   // click / Select = tick one, D-pad moves
+    leftCol->addWidget(leftTitle);
+    leftCol->addWidget(left, 1);
+    rightCol->addWidget(rightTitle);
+    rightCol->addWidget(right, 1);
+    QPushButton *toView = new QPushButton("Move to View >");
+    QPushButton *fromView = new QPushButton("< Remove from View");
+    QPushButton *allIn = new QPushButton("Use all >>");
+    QPushButton *allOut = new QPushButton("<< Remove all");
+    QPushButton *math = new QPushButton("Math channels...");
+    midCol->addStretch();
+    for (QPushButton *b : { toView, fromView, allIn, allOut })
+    {
+        b->setAutoDefault(false);
+        midCol->addWidget(b);
+    }
+    midCol->addSpacing(12);
+    math->setAutoDefault(false);
+    midCol->addWidget(math);
+    midCol->addStretch();
+    cols->addLayout(leftCol, 1);
+    cols->addLayout(midCol);
+    cols->addLayout(rightCol, 1);
+    lay->addLayout(cols, 1);
+    QLabel *keys = new QLabel("On a list: D-pad = move, Select (Space) / click = tick, Y (Enter) = move the ticked "
+                              "(or the highlighted) to the other side.  L1 / R1 = next / previous.  "
+                              "B (Esc) = Cancel.  On a button: Select = press it.");
+    keys->setWordWrap(true);
+    lay->addWidget(keys);
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    lay->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+ 
+    // Both lists in log order; each item keeps its column number
+    auto fill = [&]() {
+        int lRow = left->currentRow(), rRow = right->currentRow();
+        left->clear();
+        right->clear();
+        for (int k = 0; k < names.size(); k++)
+        {
+            QListWidgetItem *it = new QListWidgetItem(names.at(k), inView.at(k) ? right : left);
+            it->setData(Qt::UserRole, k);
+        }
+        leftTitle->setText(QString("Recorded, not in view (%1)").arg(left->count()));
+        rightTitle->setText(QString("View: in the list (%1)").arg(right->count()));
+        left->setCurrentRow(qBound(0, lRow, left->count() - 1), QItemSelectionModel::NoUpdate);
+        right->setCurrentRow(qBound(0, rRow, right->count() - 1), QItemSelectionModel::NoUpdate);
+    };
+    // Move the ticked items of one list (or the highlighted one when none is ticked)
+    auto move = [&](QListWidget *from, char to) {
+        QList<QListWidgetItem *> picked = from->selectedItems();
+        if (picked.isEmpty() && from->currentItem())
+            picked << from->currentItem();
+        for (QListWidgetItem *it : picked)
+            inView[it->data(Qt::UserRole).toInt()] = to;
+        fill();
+    };
+    QObject::connect(toView, &QPushButton::clicked, &dlg, [&]() { move(left, 1); });
+    QObject::connect(fromView, &QPushButton::clicked, &dlg, [&]() { move(right, 0); });
+    QObject::connect(allIn, &QPushButton::clicked, &dlg, [&]() { inView.fill(1); fill(); });
+    QObject::connect(allOut, &QPushButton::clicked, &dlg, [&]() { inView.fill(0); fill(); });
+    QObject::connect(math, &QPushButton::clicked, &dlg, [&]() { openMath = true; dlg.accept(); });
+    // Y (Enter) on a list = move to the other side (OK stays on the buttons)
+    for (int key : { int(Qt::Key_Return), int(Qt::Key_Enter) })
+    {
+        QShortcut *l = new QShortcut(QKeySequence(key), left, nullptr, nullptr, Qt::WidgetShortcut);
+        QObject::connect(l, &QShortcut::activated, &dlg, [&]() { move(left, 1); });
+        QShortcut *r = new QShortcut(QKeySequence(key), right, nullptr, nullptr, Qt::WidgetShortcut);
+        QObject::connect(r, &QShortcut::activated, &dlg, [&]() { move(right, 0); });
+    }
+    // Select (Space) = tick / untick only the highlighted value (Qt's own Space handling can tick two)
+    for (QListWidget *l : { left, right })
+    {
+        QShortcut *tick = new QShortcut(QKeySequence(Qt::Key_Space), l, nullptr, nullptr, Qt::WidgetShortcut);
+        QObject::connect(tick, &QShortcut::activated, &dlg, [l]() {
+            if (QListWidgetItem *it = l->currentItem())
+                it->setSelected(!it->isSelected());
+        });
+    }
+    QObject::connect(left, &QListWidget::itemDoubleClicked, &dlg, [&]() { move(left, 1); });
+    QObject::connect(right, &QListWidget::itemDoubleClicked, &dlg, [&]() { move(right, 0); });
+ 
+    fill();
+    right->setFocus();
+    dlg.resize(620, 420);
+    if (dlg.exec() != QDialog::Accepted)
+        return false;
+    hidden = others;
+    for (int k = 0; k < names.size(); k++)
+        if (!inView.at(k))
+            hidden << names.at(k);
+    return true;
+}
+// ===== end R36S View values =====
+
 class R36SCsvViewer : public QWidget
 {
 public:
@@ -4771,8 +5118,8 @@ public:
             updateAll();
         };
         list->onWheel = [this](const QPoint &, int notches) {
-            if (pickMode || data().names.isEmpty()) return;
-            sel = qBound(0, sel - notches, data().names.size() - 1);
+            if (pickMode || shown.isEmpty()) return;
+            stepSel(-notches);
             updateAll();
         };
 
@@ -4798,6 +5145,10 @@ public:
 
     // File > Open log: the same newest-first list that Select opens
     void showLogList() { openLogList(); }    
+
+    // Edit > View values / Edit > Math channels
+    void showViewValues() { openViewValues(); }
+    void showMath() { openMath(); }
 
     // A live row arrived (called from r36sCsvLiveRow)
     void liveRowAdded(int dropped)
@@ -4872,7 +5223,6 @@ protected:
     {
         const int key = e->key();
         const bool enter = key == Qt::Key_Return || key == Qt::Key_Enter;
-        const int n = data().names.size();
         if (pickMode == 1)   // graph / side picker
         {
             // up/down: Graph, Side, Colour, Accept/Cancel rows; left/right: change the choice on that row
@@ -4907,8 +5257,8 @@ protected:
         // On this desktop F7 / F8 are not the "send axis to 2D graph" keys (those belong to the FastECU window).
         const bool fastLeft  = key == Qt::Key_F7 || (key == Qt::Key_Left  && (e->modifiers() & Qt::ShiftModifier));
         const bool fastRight = key == Qt::Key_F8 || (key == Qt::Key_Right && (e->modifiers() & Qt::ShiftModifier));
-        if (key == Qt::Key_Up)                    sel = qMax(0, sel - 1);
-        else if (key == Qt::Key_Down)             sel = qMin(n - 1, sel + 1);
+        if (key == Qt::Key_Up)                    stepSel(-1);
+        else if (key == Qt::Key_Down)             stepSel(1);
         else if (fastLeft || fastRight || key == Qt::Key_Left || key == Qt::Key_Right)
         {
             int step = qMax(1, win / ((fastLeft || fastRight) ? R36S_CSV_FAST_DIV : R36S_CSV_STEP_DIV));
@@ -4916,7 +5266,8 @@ protected:
         }
         else if (enter)                           openPicker();
         else if (key == Qt::Key_Space)            openLogList();
-        else if (key == Qt::Key_S || key == Qt::Key_M) openMath();   // R36S: FN+A = S        
+        else if (key == Qt::Key_V || (key == Qt::Key_H && (e->modifiers() & Qt::ControlModifier)))
+            openViewValues();                                         // R36S: FN+X = Ctrl+H    
         else if (key == Qt::Key_Plus || key == Qt::Key_Equal || key == Qt::Key_PageUp)
             zoom(1.0 / 1.5);
         else if (key == Qt::Key_Minus || key == Qt::Key_PageDown)
@@ -4934,6 +5285,7 @@ private:
     bool repaintPending = false;
     QString lastNewest;
     int sel = 0, pos = 0, win = 600, listTop = 0;
+    QVector<int> shown;          // columns in the list, in order (hidden ones left out: Edit > View values)
     int viewStart = 0;           // saved log: first row at the left edge (the dotted line is pos, anywhere in the window)
     int plotLeft = 0, plotWidth = 0;   // where the graphs were drawn last (for clicks)
     QVector<int> graph;          // per column: 0 = not shown, 1-4 = graph
@@ -5067,6 +5419,33 @@ private:
         lastNewest = logs.value(0);
     }
 
+    // Up / down in the list: to the next shown value (hidden ones are skipped)
+    void stepSel(int by)
+    {
+        if (shown.isEmpty())
+            return;
+        int row = shown.indexOf(sel);
+        row = row < 0 ? 0 : qBound(0, row + by, shown.size() - 1);
+        sel = shown.at(row);
+    }
+ 
+    // Edit > View values (FN+X): which values are in the list
+    void openViewValues()
+    {
+        pickMode = 0;
+        QStringList hidden = r36sCsvHiddenNames();
+        bool math = false;
+        if (r36sCsvViewValues(this, data().names, hidden, math))
+        {
+            if (!r36sCsvHiddenSave(hidden))
+                QMessageBox::warning(this, "View values", "Could not write " + R36S_FILES_DIR + "log_setup.txt");
+            applyAssignments();
+        }
+        updateAll();
+        if (math)
+            openMath();
+    }
+
     // Math window: add / edit math channels on this log (shared with Logger Setup > Math)
     void openMath()
     {
@@ -5129,7 +5508,21 @@ private:
                 color[k] = it.value().color;
             }
         }
-        sel = qBound(0, sel, qMax(0, n - 1));
+        // R36S: values hidden with Edit > View values: not in the list, not graphed
+        QStringList hidden = r36sCsvHiddenNames();
+        shown.clear();
+        for (int k = 0; k < n; k++)
+        {
+            bool hide = false;
+            for (const QString &h : hidden)
+                if (d.names.at(k).compare(h, Qt::CaseInsensitive) == 0) { hide = true; break; }
+            if (hide)
+                graph[k] = 0;
+            else
+                shown << k;
+        }
+        if (!shown.contains(sel))
+            sel = shown.isEmpty() ? 0 : shown.first();
     }
 
     void openPicker()
@@ -5211,13 +5604,20 @@ private:
         QFontMetrics fm(font());
         int rh = rowHeight();
         int visible = qMax(1, r.height() / rh);
-        if (sel < listTop) listTop = sel;
-        if (sel >= listTop + visible) listTop = sel - visible + 1;
+        int selRow = qMax(0, shown.indexOf(sel));   // listTop and rows count shown values only
+        if (selRow < listTop) listTop = selRow;
+        if (selRow >= listTop + visible) listTop = selRow - visible + 1;
         listTop = qMax(0, listTop);
         int tagW = fm.horizontalAdvance("4B") + 8;
-        for (int i = 0; i < visible && listTop + i < d.names.size(); i++)
+        if (shown.isEmpty() && !d.names.isEmpty())
         {
-            int k = listTop + i;
+            p.setPen(palette().text().color());
+            p.drawText(r.adjusted(6, 6, -6, -6), Qt::AlignTop | Qt::AlignLeft | Qt::TextWordWrap,
+                       "All values are hidden.\nEdit > View values (FN+X) to bring them back.");
+        }
+        for (int i = 0; i < visible && listTop + i < shown.size(); i++)
+        {
+            int k = shown.at(listTop + i);
             QRect row(r.x(), r.y() + i * rh, r.width(), rh);
             bool on = k == sel;
             if (on)
@@ -5530,7 +5930,7 @@ private:
     {
         if (pickMode)
             return;
-        int k = listTop + at.y() / qMax(1, rowHeight());
+        int k = shown.value(listTop + at.y() / qMax(1, rowHeight()), -1);   // a shown value
         if (k < 0 || k >= data().names.size())
             return;
         sel = k;
@@ -6481,6 +6881,21 @@ static QWidget *r36sDesktopOverlay()
             QAction *openLog = file->addAction("Open log");
             file->addSeparator();
             QAction *quit = file->addAction("Quit");
+            // R36S: Edit (CSV viewer page only): View values / Math channels
+            QMenu *edit = bar->addMenu("Edit");
+            QAction *viewValues = edit->addAction("View values...   (FN+X)");
+            QAction *mathChannels = edit->addAction("Math channels...   (FN+A)");
+            QObject::connect(viewValues, &QAction::triggered, viewValues, []() {
+                if (r36sCsvViewer)
+                    r36sCsvViewer->showViewValues();
+            });
+            QObject::connect(mathChannels, &QAction::triggered, mathChannels, []() {
+                if (r36sCsvViewer)
+                    r36sCsvViewer->showMath();
+            });
+            QObject::connect(stack, &QStackedWidget::currentChanged, edit, [edit](int page) {
+                edit->menuAction()->setVisible(page == 0);   // page 0 = CSV viewer
+            });
             QMenu *help = bar->addMenu("Help");
             QAction *controls = help->addAction("Controls (PC / R36S)");
             QObject::connect(file, &QMenu::aboutToShow, file, [openLog, stack]() {
@@ -6702,7 +7117,8 @@ static QString r36sControlsHtml()
             { "+ / -  or wheel","R2 / L2  or right stick", "Zoom in / out (the dotted line stays put)" },
             { "Click in setup", "A in setup",          "Pick the graph / side / colour / Accept / Cancel under the pointer" },
             { "Space",          "Select",              "Log list (also File > Open log)" },
-            { "S or M, or right-click", "FN + A, or X", "Math channels: add / edit / test (same list as Logger Setup > Math)" },    
+            { "S or M, or right-click", "FN + A, or X", "Math channels: add / edit / test (same list as Logger Setup > Math). Also Edit > Math channels" },
+            { "Ctrl+H or V",    "FN + X",              "View values: pick which values are in the list (hidden ones stay in the log). Also Edit > View values" },            
             { "Esc",            "B",                   "Close the setup / log list" },
         } },
         { "Desktop 3: 2D / 3D graph", {
