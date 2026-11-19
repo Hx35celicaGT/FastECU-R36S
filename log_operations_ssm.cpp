@@ -7245,6 +7245,8 @@ static QString r36sControlsHtml()
             { "Ctrl+J",         "FN + Y",              "Interpolate vertical" },
             { "Ctrl+I",         "FN + B",              "Interpolate both ways" },
             { "Ctrl+C / Ctrl+V","-",                   "Copy / paste the selected cells" },
+            { "Ctrl+Z",         "FN + Select",         "Undo the last map edit, again for the one before (Edit > Undo map edit)" },            
+            { "Ctrl+Z",         "FN + Select",         "Undo the last map edit, again for the one before (Edit > Undo map edit)" },            
             { "F6",             "FN + D-pad up",       "Send this map to the 2D / 3D graph" },
             { "F7",             "FN + D-pad left",     "Send its X axis to the 2D graph" },
             { "F8",             "FN + D-pad right",    "Send its Y axis to the 2D graph" },

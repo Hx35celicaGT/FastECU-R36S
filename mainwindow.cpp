@@ -15,6 +15,8 @@
 #include <QGridLayout>
 #include <algorithm>
 
+QString r36sUndoRestore(FileActions::EcuCalDefStructure **defs, int count);   // R36S (menu_actions.cpp)
+
 // ===== R36S: bottom log boxes in a resizable grid =====
 // The boxes live in a grid inside logBoxWidget. When you drag the area taller,
 // the boxes re-flow into more rows (fewer per row), so each box gets bigger,
@@ -406,6 +408,47 @@ MainWindow::MainWindow(QString peerAddress, QString peerPassword, QWidget *paren
             help = ui->menubar->addMenu("Help");
         QAction *controls = help->addAction("Controls (PC / R36S)");
         connect(controls, &QAction::triggered, this, [this]() { r36sShowControls(this); });
+    }
+
+    // R36S: Edit > Undo map edit (Ctrl+Z; FN+Select on the R36S). See r36sUndoNote in menu_actions.cpp.
+    {
+        QMenu *edit = nullptr;
+        for (QMenu *m : ui->menubar->findChildren<QMenu*>())
+            if (m->title().remove('&') == "Edit")
+                edit = m;
+        if (!edit)
+            edit = ui->menubar->addMenu("Edit");
+        QAction *undo = new QAction("Undo map edit", this);
+        undo->setShortcut(QKeySequence::Undo);
+        undo->setShortcutContext(Qt::WindowShortcut);
+        edit->insertAction(edit->actions().value(0), undo);
+        if (edit->actions().size() > 1)
+            edit->insertSeparator(edit->actions().value(1));
+        addAction(undo);                          // Ctrl+Z works even when the menu bar is hidden
+        connect(undo, &QAction::triggered, this, [this]() {
+            QString window = r36sUndoRestore(ecuCalDef, ecuCalDefIndex);
+            if (window.isEmpty())
+            {
+                statusBar()->showMessage("Nothing to undo", 3000);
+                return;
+            }
+            // redraw every open map (the edited one last, so it is the active one)
+            QMdiSubWindow *edited = nullptr;
+            for (QMdiSubWindow *w : ui->mdiArea->subWindowList())
+            {
+                if (!w->findChild<QTableWidget*>(w->objectName()))
+                    continue;
+                if (w->objectName() == window) { edited = w; continue; }
+                ui->mdiArea->setActiveSubWindow(w);
+                set_maptablewidget_items();
+            }
+            if (edited)
+            {
+                ui->mdiArea->setActiveSubWindow(edited);
+                set_maptablewidget_items();
+            }
+            statusBar()->showMessage("Undo: " + window.section(',', 2, 2), 3000);
+        });
     }
 
     // R36S: View > Log views opens the Logger Setup window (6 boxes, Log to CSV, switches, math,

@@ -26,6 +26,108 @@ static float rom_value_for_write(const QString &storagetype, QString &rom_value)
     return v.f;
 }
 
+// ===== R36S: undo for map edits (Edit > Undo map edit, Ctrl+Z; FN+Select on the R36S) =====
+// Just before a map edit first writes to the ROM (Set value, fine / coarse steps, interpolate,
+// paste, Paste Table), the calibration's data is kept. Ctrl+Z puts the newest one back, again for
+// the one before, and so on (30 steps). Writes to the same map less than 0.7 s apart are one step,
+// so a held R2 is undone in one go. Qt shares the kept copies until the data changes, so a step
+// costs about one ROM size of memory. The file on the card only changes when you save.
+#include <QElapsedTimer>
+#include <QKeyEvent>
+#include <QApplication>
+ 
+struct R36SUndoStep
+{
+    const FileActions::EcuCalDefStructure *def = nullptr;   // which open calibration
+    QString romId;
+    int romSize = 0;
+    QString window;            // the map window that was edited ("rom,map,name,type")
+    QByteArray rom;
+    QStringList map, x, y, cmin, cmax;
+};
+static QList<R36SUndoStep> r36sUndo;            // newest last
+static QElapsedTimer r36sUndoLast;              // time of the last write
+static QString r36sUndoLastWindow;
+static const int R36S_UNDO_MAX = 30;
+
+static bool r36sUndoRepeat = false;             // the key being handled is a held key's repeat
+
+// Watches every key press, so an edit can tell a held key's repeat from a new press
+class R36SUndoKeyWatch : public QObject
+{
+public:
+    using QObject::QObject;
+protected:
+    bool eventFilter(QObject *o, QEvent *e) override
+    {
+        if (e->type() == QEvent::KeyPress)
+            r36sUndoRepeat = static_cast<QKeyEvent *>(e)->isAutoRepeat();
+        else if (e->type() == QEvent::MouseButtonPress)
+            r36sUndoRepeat = false;
+        return QObject::eventFilter(o, e);
+    }
+};
+ 
+// Called by set_rom_data_value() before every write
+static void r36sUndoNote(FileActions::EcuCalDefStructure *def, const QString &window)
+{
+    if (!def)
+        return;
+    static bool watching = false;
+    if (!watching && qApp)
+    {
+        qApp->installEventFilter(new R36SUndoKeyWatch(qApp));
+        watching = true;
+    }
+    // Same step: the other writes of this one edit (microseconds apart), or a held key's repeat
+    bool sameEdit = !r36sUndo.isEmpty() && window == r36sUndoLastWindow && r36sUndo.last().def == def &&
+                    r36sUndoLast.isValid() && (r36sUndoLast.elapsed() < 50 || (r36sUndoRepeat && r36sUndoLast.elapsed() < 700));
+    r36sUndoLast.restart();
+    r36sUndoLastWindow = window;
+    if (sameEdit)
+        return;
+    R36SUndoStep s;
+    s.def = def;
+    s.romId = def->RomId;
+    s.romSize = def->FullRomData.size();
+    s.window = window;
+    s.rom = def->FullRomData;
+    s.map = def->MapData;
+    s.x = def->XScaleData;
+    s.y = def->YScaleData;
+    s.cmin = def->MapCellColorMin;
+    s.cmax = def->MapCellColorMax;
+    r36sUndo.append(s);
+    while (r36sUndo.size() > R36S_UNDO_MAX)
+        r36sUndo.removeFirst();
+}
+ 
+// Ctrl+Z: put back the newest step whose calibration is still open. defs / count = the open
+// calibrations. Returns the edited map window's name, "" when there is nothing to undo.
+QString r36sUndoRestore(FileActions::EcuCalDefStructure **defs, int count)
+{
+    while (!r36sUndo.isEmpty())
+    {
+        R36SUndoStep s = r36sUndo.takeLast();
+        FileActions::EcuCalDefStructure *def = nullptr;
+        for (int i = 0; i < count; i++)
+            if (defs[i] == s.def)
+                def = defs[i];
+        if (!def || def->RomId != s.romId || def->FullRomData.size() != s.romSize)
+            continue;                                  // that calibration was closed: skip its steps
+        def->FullRomData = s.rom;
+        def->MapData = s.map;
+        def->XScaleData = s.x;
+        def->YScaleData = s.y;
+        def->MapCellColorMin = s.cmin;
+        def->MapCellColorMax = s.cmax;
+        r36sUndoLast.invalidate();                     // the next edit is a new step
+        return s.window;
+    }
+    return QString();
+}
+// ===== end R36S undo =====
+
 void MainWindow::menu_action_triggered(QString action)
 {
         // R36S: ignore Logging/CSV/Connect/Disconnect during a ROM read/write, and Start while the CSV records
@@ -1421,6 +1523,9 @@ void MainWindow::set_rom_data_value(uint8_t rom_number, uint32_t data_address, u
         uint32_t dword_value;
         float float_value;
     } map_data_value;
+
+    // R36S: keep the data for Ctrl+Z before the first write of an edit
+    r36sUndoNote(ecuCalDef[rom_number], ui->mdiArea->activeSubWindow() ? ui->mdiArea->activeSubWindow()->objectName() : QString());
 
     map_data_value.float_value = map_value;
     emit LOG_D("set_rom_data_value: 0x" + QString::number(map_data_value.dword_value, 16) + " | 0x" + QString::number(value_index, 16), true, true);
