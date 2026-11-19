@@ -85,6 +85,7 @@ const std::map<int, Mapping> kFnMap = {
     { BTN_DPAD_LEFT,  { Action::Key, KEY_F7,      false, true } },   // D-pad left:  F7 Send X axis to 2D graph
     { BTN_DPAD_RIGHT, { Action::Key, KEY_F8,      false, true } },   // D-pad right: F8 Send Y axis to 2D graph
     { BTN_DPAD_DOWN,  { Action::Key, KEY_F9,      false, true } },   // D-pad down:  F9 Copy Table
+    { BTN_SELECT,     { Action::Key, KEY_Z,       true,  true } },   // Select: Ctrl+Z undo the last map edit 
 };
 // =======================================================================================
 
