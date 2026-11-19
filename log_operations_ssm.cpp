@@ -3978,18 +3978,158 @@ QString r36sSetValueDialog(QWidget *parent, QTableWidget *table, bool *ok)
 #include <cfloat>
 #include <functional>
 
+// ===== R36S: math channels in the CSV viewer (shared with the logger) =====
+// The "math =" lines of log_setup.txt are the ONE list of math channels. The logger works
+// them out live; the CSV viewer works the same lines out from a log's columns. So a math
+// channel built and checked on an old log works the same way while logging, and the other way
+// round. A math channel that was recorded in the log is worked out again from its inputs when
+// they are all in the log (an edited formula shows straight away); if not, the recorded column stays.
+ 
+// The "math =" lines of log_setup.txt (the text after "math ="), in file order
+static QStringList r36sMathFileLines()
+{
+    QStringList out;
+    QFile f(R36S_FILES_DIR + "log_setup.txt");
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+        return out;
+    while (!f.atEnd())
+    {
+        QString line = QString::fromUtf8(f.readLine()).trimmed();
+        if (line.startsWith('#') || !line.contains('='))
+            continue;
+        if (line.section('=', 0, 0).trimmed().toLower() == "math")
+            out << line.section('=', 1).trimmed();
+    }
+    return out;
+}
+ 
+// Write the math lines back to log_setup.txt. Every other line stays as it is; the math lines
+// go where the first one was (or above the display / log lines).
+static bool r36sMathFileSave(const QStringList &maths)
+{
+    QString path = R36S_FILES_DIR + "log_setup.txt";
+    QStringList kept;
+    int at = -1;
+    QFile f(path);
+    if (f.open(QIODevice::ReadOnly | QIODevice::Text))
+    {
+        while (!f.atEnd())
+        {
+            QString raw = QString::fromUtf8(f.readLine());
+            while (raw.endsWith('\n') || raw.endsWith('\r'))
+                raw.chop(1);
+            QString t = raw.trimmed();
+            QString kind = (!t.startsWith('#') && t.contains('=')) ? t.section('=', 0, 0).trimmed().toLower() : QString();
+            if (kind == "math")
+            {
+                if (at < 0) at = kept.size();
+                continue;
+            }
+            if (at < 0 && (kind == "display" || kind == "log" || kind == "switch" || kind == "warn"))
+                at = kept.size();
+            kept << raw;
+        }
+        f.close();
+    }
+    if (at < 0)
+        at = kept.size();
+    for (int i = maths.size() - 1; i >= 0; i--)
+        kept.insert(at, "math = " + maths.at(i));
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+        return false;
+    QTextStream os(&f);
+    for (const QString &l : kept)
+        os << l << "\n";
+    return true;
+}
+ 
+// One math line as the CSV viewer works it out
+struct R36SCsvCalc
+{
+    int col = -1;                      // its column (a new one, or the recorded one)
+    QString name, formula;
+    QHash<QString, int> refs;          // lower-case [name] -> column
+    bool plusMinus = false;            // only + and -: decimals follow the inputs
+    bool hasPoint = false;             // a number like 0.5 in it
+};
+ 
+// Plan the math lines over a log's columns, in file order. A line can use the log's columns
+// and the math lines above it. names = the columns (math columns are added to it).
+// why gets one entry per line: empty = worked out on this log, else the reason it isn't.
+static QVector<R36SCsvCalc> r36sCsvMathPlan(const QStringList &lines, QStringList &names, QStringList &why)
+{
+    QVector<R36SCsvCalc> out;
+    why.clear();
+    QHash<QString, int> byName;
+    for (int k = 0; k < names.size(); k++)
+        byName.insert(names.at(k).toLower(), k);
+    static const QRegularExpression nameRe("\\[([^\\]]*)\\]");
+    for (const QString &line : lines)
+    {
+        R36SMathChannel m = r36sMathParse(line);
+        if (m.name.isEmpty() || m.formula.isEmpty())
+        {
+            why << "needs  Name | formula";
+            continue;
+        }
+        R36SCsvCalc c;
+        c.name = m.name;
+        c.formula = m.formula;
+        QString signs = m.formula;                 // the formula without the [names] (names can hold / )
+        signs.remove(nameRe);
+        c.plusMinus = !signs.contains('*') && !signs.contains('/');
+        c.hasPoint = signs.contains('.');
+        QStringList missing;
+        QRegularExpressionMatchIterator it = nameRe.globalMatch(m.formula);
+        while (it.hasNext())
+        {
+            QString n = it.next().captured(1).trimmed();
+            int k = byName.value(n.toLower(), -1);
+            if (k < 0 || n.compare(m.name, Qt::CaseInsensitive) == 0)
+            {
+                if (!missing.contains("[" + n + "]"))
+                    missing << "[" + n + "]";
+                continue;
+            }
+            c.refs.insert(n.toLower(), k);
+        }
+        int own = byName.value(m.name.toLower(), -1);
+        if (!missing.isEmpty())
+        {
+            why << (own >= 0 ? "recorded in this log; can't work it out again, not in the log: "
+                             : "not in this log: ") + missing.join(", ");
+            continue;
+        }
+        if (own >= 0)
+            c.col = own;                   // recorded too: worked out again
+        else
+        {
+            c.col = names.size();
+            names << m.name;
+            byName.insert(m.name.toLower(), c.col);
+        }
+        out << c;
+        why << QString();
+    }
+    return out;
+}
+ 
 struct R36SCsvData
 {
     QString path;
-    QStringList names;                 // columns after Time
+    QStringList names;                 // columns after Time (math columns at the end)
     QVector<double> time;
     QVector<QVector<float> > cols;
     QVector<float> lo, hi;             // whole-log min/max per column
     QVector<int> dec;                  // decimals seen per column
     double t0 = 0;                     // time of the first row (kept when old rows are dropped)
-
-    void clear() { path.clear(); names.clear(); time.clear(); cols.clear(); lo.clear(); hi.clear(); dec.clear(); t0 = 0; }
-
+    int baseCols = 0;                  // columns that come from the file (the rest are math)
+    QVector<R36SCsvCalc> calc;         // math lines worked out here
+    QVector<char> isCalc;              // per column: 1 = worked out here
+ 
+    void clear() { path.clear(); names.clear(); time.clear(); cols.clear(); lo.clear(); hi.clear(); dec.clear(); t0 = 0;
+                   baseCols = 0; calc.clear(); isCalc.clear(); }
+ 
     // Live: drop the oldest rows, keeping the min/max already seen
     int trimTo(int keep)
     {
@@ -4002,7 +4142,7 @@ struct R36SCsvData
         return drop;
     }
     int rows() const { return time.size(); }
-
+ 
     void setNames(const QStringList &header)   // header starts with Time
     {
         names.clear();
@@ -4012,13 +4152,81 @@ struct R36SCsvData
             if (!n.isEmpty())
                 names << n;
         }
+        baseCols = names.size();
         time.clear();
-        cols = QVector<QVector<float> >(names.size());
-        lo = QVector<float>(names.size(), FLT_MAX);
-        hi = QVector<float>(names.size(), -FLT_MAX);
-        dec = QVector<int>(names.size(), 0);
+        cols = QVector<QVector<float> >(baseCols);
+        lo = QVector<float>(baseCols, FLT_MAX);
+        hi = QVector<float>(baseCols, -FLT_MAX);
+        dec = QVector<int>(baseCols, 0);
+        addCalc();
     }
-
+ 
+    // The math columns from log_setup.txt (columns past baseCols are dropped and made again)
+    void addCalc()
+    {
+        names = names.mid(0, baseCols);
+        QStringList why;
+        calc = r36sCsvMathPlan(r36sMathFileLines(), names, why);
+        cols.resize(names.size());
+        lo.resize(baseCols);
+        hi.resize(baseCols);
+        lo.resize(names.size());
+        hi.resize(names.size());
+        dec.resize(names.size());
+        isCalc = QVector<char>(names.size(), 0);
+        for (const R36SCsvCalc &c : calc)
+        {
+            isCalc[c.col] = 1;
+            lo[c.col] = FLT_MAX;               // min / max of a math column: from its own values only
+            hi[c.col] = -FLT_MAX;
+            dec[c.col] = 0;
+        }
+    }
+ 
+    // Work out the math columns for one row
+    void calcRow(int r)
+    {
+        for (const R36SCsvCalc &c : calc)
+        {
+            std::function<double(const QString &, bool &)> lookup = [this, &c, r](const QString &n, bool &good) {
+                int k = c.refs.value(n.trimmed().toLower(), -1);
+                good = k >= 0 && r < cols.at(k).size();
+                return good ? double(cols.at(k).at(r)) : 0.0;
+            };
+            bool ok = false;
+            double v = r36sEvalMath(c.formula, lookup, ok);
+            QVector<float> &out = cols[c.col];
+            while (out.size() <= r)
+                out.append(0.0f);
+            if (!ok)                                  // divide by zero: repeat the last value
+            {
+                out[r] = r > 0 ? out.at(r - 1) : 0.0f;
+                continue;
+            }
+            out[r] = float(v);
+            lo[c.col] = qMin(lo.at(c.col), out.at(r));
+            hi[c.col] = qMax(hi.at(c.col), out.at(r));
+            int d = 3;
+            if (c.plusMinus)
+            {
+                d = c.hasPoint ? 2 : 0;
+                for (int k : c.refs)
+                    d = qMax(d, dec.at(k));
+            }
+            dec[c.col] = d;
+        }
+    }
+ 
+    // Math lines changed: work them out again over the rows kept (used while live)
+    void recalc()
+    {
+        addCalc();
+        for (const R36SCsvCalc &c : calc)
+            cols[c.col] = QVector<float>(rows(), 0.0f);
+        for (int r = 0; r < rows(); r++)
+            calcRow(r);
+    }
+ 
     void addRow(const QStringList &f)          // f starts with Time
     {
         if (f.isEmpty() || names.isEmpty())
@@ -4032,6 +4240,11 @@ struct R36SCsvData
         time.append(t);
         for (int k = 0; k < names.size(); k++)
         {
+            if (isCalc.value(k))
+            {
+                cols[k].append(0.0f);                  // filled in by calcRow below
+                continue;
+            }
             QString s = k + 1 < f.size() ? f.at(k + 1).trimmed() : QString();
             float v = s.toFloat(&ok);
             if (!ok)
@@ -4046,9 +4259,10 @@ struct R36SCsvData
             }
             cols[k].append(v);
         }
+        calcRow(time.size() - 1);
     }
 };
-
+ 
 static bool r36sCsvLoad(const QString &path, R36SCsvData &d)
 {
     QFile f(path);
@@ -4160,6 +4374,356 @@ protected:
 private:
     int wheelRest = 0;
 };
+
+// ===== R36S: Math window (CSV viewer: FN+A / S / M, or X = right-click) =====
+// The same math channels as Logger Setup > Math (the "math =" lines of log_setup.txt).
+// A math line is  Name | formula | unit. The formula can use any number of values:
+//     [A/F Correction #1] + [A/F Learning #1]
+//     [Wideband Lambda (AEM)] * (14.7 - 0.0581 * [Ethanol Content (Arduino)])
+// It is built with the D-pad (pick a value, a sign, a number) or typed on the PC, and tested
+// on the open log as you go. Saved math is used by the logger the next time Logging starts.
+#include <QContextMenuEvent>
+#include <QListWidget>
+#include <QLineEdit>
+#include <QFormLayout>
+#include <QDialogButtonBox>
+#include <QMessageBox>
+#include <QShortcut>
+ 
+// The name used when Name is left blank: the formula without the brackets ("A + B", "A x B")
+static QString r36sMathNameFromFormula(const QString &formula)
+{
+    QString n = formula;
+    n.remove('[').remove(']').replace('*', 'x');
+    return n.simplified();
+}
+ 
+// A name the CSV header and log_setup.txt can hold
+static QString r36sMathCleanName(QString n)
+{
+    n.remove(',').remove('|').remove('[').remove(']');
+    return n.simplified();
+}
+ 
+// Edit one math line (Name | formula | unit). names = values it can use.
+// test(formula, ok) = the result line shown under the formula. taken = names it can't have.
+// Returns false on Cancel.
+static bool r36sMathEdit(QWidget *parent, QString &line, const QStringList &names, const QStringList &taken,
+                         const std::function<QString(const QString &, bool &)> &test)
+{
+    R36SMathChannel m = r36sMathParse(line);
+    QDialog dlg(parent);
+    dlg.setWindowTitle(line.isEmpty() ? "New math channel" : "Edit math channel");
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QFormLayout *form = new QFormLayout;
+ 
+    QLineEdit *name = new QLineEdit(m.name == r36sMathNameFromFormula(m.formula) ? QString() : m.name);
+    name->setPlaceholderText("blank = the formula");
+    QLineEdit *formula = new QLineEdit(m.formula);
+    formula->setPlaceholderText("pick below, or type  [Value] + [Value] * 2");
+    QComboBox *valueBox = new QComboBox;
+    valueBox->addItems(names);
+    QPushButton *addValue = new QPushButton("Add value");
+    QHBoxLayout *valueRow = new QHBoxLayout;
+    valueRow->addWidget(valueBox, 1);
+    valueRow->addWidget(addValue);
+    QHBoxLayout *signRow = new QHBoxLayout;
+    QList<QPair<QString, QString> > signs = { {"+", "+"}, {"-", "-"}, {"x", "*"}, {"/", "/"}, {"(", "("}, {")", ")"} };
+    QList<QPushButton *> signButtons;
+    for (const QPair<QString, QString> &s : signs)
+    {
+        QPushButton *b = new QPushButton(s.first);
+        b->setMinimumWidth(34);
+        b->setProperty("token", s.second);
+        signRow->addWidget(b);
+        signButtons << b;
+    }
+    QPushButton *removeLast = new QPushButton("Remove last");
+    signRow->addWidget(removeLast);
+    QComboBox *number = new QComboBox;   // common numbers; any number can be typed on the PC
+    number->setEditable(true);
+    number->addItems(QStringList() << "14.7" << "100" << "1000" << "2" << "0.5" << "60" << "1.8" << "32"
+                                   << "0.0581" << "6.89476" << "14.696" << "9.765" << "1" << "10");
+    QPushButton *addNumber = new QPushButton("Add number");
+    QHBoxLayout *numberRow = new QHBoxLayout;
+    numberRow->addWidget(number, 1);
+    numberRow->addWidget(addNumber);
+    QComboBox *unit = new QComboBox;
+    unit->setEditable(true);
+    unit->addItems(QStringList() << "" << "AFR" << "lambda" << "%" << "psi" << "kPa" << "ratio" << "g/rev"
+                                 << "deg" << "F" << "C" << "V" << "rpm" << "ms" << "g/s");
+    unit->setCurrentText(m.unit);
+    QLabel *result = new QLabel;
+    result->setWordWrap(true);
+ 
+    form->addRow("Name", name);
+    form->addRow("Formula", formula);
+    form->addRow("Value", valueRow);
+    form->addRow("Sign", signRow);
+    form->addRow("Number", numberRow);
+    form->addRow("Unit", unit);
+    lay->addLayout(form);
+    lay->addWidget(result);
+    QLabel *keys = new QLabel("Y (Enter) = OK    B (Esc) = Cancel    Select (Space) = press the highlighted button");
+    keys->setWordWrap(true);
+    lay->addWidget(keys);
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    lay->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+ 
+    auto add = [formula](const QString &token) {
+        QString t = formula->text().trimmed();
+        formula->setText(t.isEmpty() ? token : t + " " + token);
+    };
+    QObject::connect(addValue, &QPushButton::clicked, &dlg, [=]() {
+        if (valueBox->currentIndex() >= 0) add("[" + valueBox->currentText() + "]");
+    });
+    QObject::connect(addNumber, &QPushButton::clicked, &dlg, [=]() {
+        bool ok = false;
+        number->currentText().trimmed().toDouble(&ok);
+        if (ok) add(number->currentText().trimmed());
+    });
+    for (QPushButton *b : signButtons)
+        QObject::connect(b, &QPushButton::clicked, &dlg, [=]() { add(b->property("token").toString()); });
+    QObject::connect(removeLast, &QPushButton::clicked, &dlg, [=]() {
+        QString t = formula->text().trimmed();
+        if (t.endsWith(']') && t.lastIndexOf('[') >= 0)
+            t = t.left(t.lastIndexOf('['));                       // a whole [value]
+        else if (!t.isEmpty() && (t.at(t.size() - 1).isDigit() || t.at(t.size() - 1) == '.'))
+        {
+            int i = t.size();
+            while (i > 0 && (t.at(i - 1).isDigit() || t.at(i - 1) == '.')) i--;
+            t = t.left(i);                                        // a whole number
+        }
+        else
+            t.chop(1);                                            // a sign
+        formula->setText(t.trimmed());
+    });
+ 
+    // The result on the open log, and whether OK can be pressed
+    auto check = [=]() {
+        bool ok = false;
+        QString f = formula->text().trimmed();
+        QString text = f.isEmpty() ? QString("Pick a value to start.") : test(f, ok);
+        QString n = r36sMathCleanName(name->text().isEmpty() ? r36sMathNameFromFormula(f) : name->text());
+        bool clash = !n.isEmpty() && taken.contains(n, Qt::CaseInsensitive);
+        if (clash)
+            text = "The name \"" + n + "\" is already a logged value or another math channel: give it a Name.";
+        result->setText(text);
+        result->setStyleSheet(ok && !clash ? "color: #1a7f37;" : "color: #b42318;");
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(!f.isEmpty() && !n.isEmpty() && !clash);
+    };
+    QObject::connect(formula, &QLineEdit::textChanged, &dlg, check);
+    QObject::connect(name, &QLineEdit::textChanged, &dlg, check);
+    check();
+    valueBox->setFocus();
+ 
+    if (dlg.exec() != QDialog::Accepted)
+        return false;
+    QString f = formula->text().simplified();
+    QString n = r36sMathCleanName(name->text().isEmpty() ? r36sMathNameFromFormula(f) : name->text());
+    QString u = unit->currentText().trimmed().remove('|').remove(',');
+    line = n + " | " + f + (u.isEmpty() ? QString() : " | " + u);
+    return true;
+}
+ 
+// The Math window: every math line, and whether it works on this log. row = the marker's row.
+// Returns true when the math lines were changed and saved; lastName = the one last added / edited.
+static bool r36sCsvMathWindow(QWidget *parent, const R36SCsvData &d, int row, QString &lastName)
+{
+    QStringList lines = r36sMathFileLines();
+    const QStringList base = d.names.mid(0, d.baseCols);
+ 
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Math channels");
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QLabel *about = new QLabel("The same math channels as Logger Setup > Math. Saved here, they show in this "
+                               "viewer now and in the logger the next time Logging starts.");
+    about->setWordWrap(true);
+    lay->addWidget(about);
+    QListWidget *list = new QListWidget;
+    lay->addWidget(list, 1);
+    QHBoxLayout *row1 = new QHBoxLayout;
+    QPushButton *bNew = new QPushButton("New");
+    QPushButton *bEdit = new QPushButton("Edit");
+    QPushButton *bDelete = new QPushButton("Delete");
+    QPushButton *bUp = new QPushButton("Move up");
+    QPushButton *bDown = new QPushButton("Move down");
+    for (QPushButton *b : { bNew, bEdit, bDelete, bUp, bDown })
+    {
+        b->setAutoDefault(false);
+        row1->addWidget(b);
+    }
+    lay->addLayout(row1);
+    QLabel *keys = new QLabel("On the list: Y (Enter) = Edit, X (right-click / Delete) = Delete.  "
+                              "On a button: Select (Space) = press it, Y (Enter) = Save.  B (Esc) = Cancel");
+    keys->setWordWrap(true);
+    lay->addWidget(keys);
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    lay->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+ 
+    auto fill = [&](int select) {
+        QStringList names = base, why;
+        r36sCsvMathPlan(lines, names, why);
+        list->clear();
+        for (int i = 0; i < lines.size(); i++)
+        {
+            R36SMathChannel m = r36sMathParse(lines.at(i));
+            QString text = m.name + "  =  " + m.formula + (m.unit.isEmpty() ? QString() : "   [" + m.unit + "]");
+            QString w = why.value(i);
+            text += "\n      " + (w.isEmpty() ? QString("works on this log") : w);
+            QListWidgetItem *it = new QListWidgetItem(text, list);
+            it->setForeground(w.isEmpty() ? QColor("#1a7f37") : QColor("#9a6700"));
+        }
+        if (lines.isEmpty())
+            new QListWidgetItem("(no math channels yet: press New)", list);
+        list->setCurrentRow(qBound(0, select, qMax(0, list->count() - 1)));
+        bool any = !lines.isEmpty();
+        bEdit->setEnabled(any);
+        bDelete->setEnabled(any);
+        bUp->setEnabled(any);
+        bDown->setEnabled(any);
+    };
+ 
+    // What line i may use: the log's columns and the math lines above it
+    auto usable = [&](int i, QStringList &taken) {
+        QStringList names = base, why;
+        r36sCsvMathPlan(lines.mid(0, i), names, why);
+        taken = base;                                  // a math name can't be a logged value...
+        for (int k = 0; k < lines.size(); k++)        // ...or another math channel
+            if (k != i)
+                taken << r36sMathParse(lines.at(k)).name;
+        if (i < lines.size())
+            taken.removeAll(r36sMathParse(lines.at(i)).name);
+        return names;
+    };
+ 
+    // The result of a formula on this log: at the marker, and min / max over the log
+    auto tester = [&d, row](const QStringList &names) {
+        return [&d, row, names](const QString &formula, bool &ok) -> QString {
+            ok = false;
+            QHash<QString, int> refs;
+            QStringList missing;
+            static const QRegularExpression nameRe("\\[([^\\]]*)\\]");
+            QRegularExpressionMatchIterator it = nameRe.globalMatch(formula);
+            while (it.hasNext())
+            {
+                QString n = it.next().captured(1).trimmed();
+                int k = -1;
+                for (int j = 0; j < names.size() && k < 0; j++)
+                    if (names.at(j).compare(n, Qt::CaseInsensitive) == 0)
+                        k = d.names.indexOf(names.at(j));
+                if (k < 0)
+                    missing << "[" + n + "]";
+                else
+                    refs.insert(n.toLower(), k);
+            }
+            if (!missing.isEmpty())
+                return "Not in this log: " + missing.join(", ") +
+                       ". It still works while logging if the ECU / Arduino has that value.";
+            if (d.rows() == 0)
+            {
+                ok = true;
+                return "No rows in this log to test with.";
+            }
+            auto at = [&](int r, bool &good) {
+                std::function<double(const QString &, bool &)> lookup = [&](const QString &n, bool &g) {
+                    int k = refs.value(n.trimmed().toLower(), -1);
+                    g = k >= 0 && r < d.cols.at(k).size();
+                    return g ? double(d.cols.at(k).at(r)) : 0.0;
+                };
+                return r36sEvalMath(formula, lookup, good);
+            };
+            double lo = DBL_MAX, hi = -DBL_MAX;
+            int good = 0;
+            for (int r = 0; r < d.rows(); r++)
+            {
+                bool g = false;
+                double v = at(r, g);
+                if (!g) continue;
+                good++;
+                lo = qMin(lo, v);
+                hi = qMax(hi, v);
+            }
+            if (good == 0)
+                return "Can't work this out: check the brackets and signs (or it divides by zero).";
+            ok = true;
+            bool g = false;
+            double now = at(qBound(0, row, d.rows() - 1), g);
+            return QString("At the marker: %1     min %2     max %3   (this log)")
+                .arg(g ? QString::number(now, 'g', 6) : QString("--"))
+                .arg(QString::number(lo, 'g', 6)).arg(QString::number(hi, 'g', 6));
+        };
+    };
+ 
+    bool changed = false;
+    auto editAt = [&](int i) {                         // i == lines.size(): a new line
+        QStringList taken;
+        QStringList names = usable(i, taken);
+        QString line = i < lines.size() ? lines.at(i) : QString();
+        if (!r36sMathEdit(&dlg, line, names, taken, tester(names)))
+            return;
+        if (i < lines.size()) lines[i] = line;
+        else lines << line;
+        lastName = r36sMathParse(line).name;
+        changed = true;
+        fill(i);
+    };
+    auto deleteAt = [&](int i) {
+        if (i < 0 || i >= lines.size())
+            return;
+        QMessageBox q(QMessageBox::Question, "Delete math channel",
+                      "Delete " + r36sMathParse(lines.at(i)).name + "?\n\nY (Enter) = Yes    B (Esc) = No",
+                      QMessageBox::Yes | QMessageBox::No, &dlg);
+        q.setDefaultButton(QMessageBox::Yes);
+        if (q.exec() != QMessageBox::Yes)
+            return;
+        lines.removeAt(i);
+        changed = true;
+        fill(i);
+    };
+    auto moveAt = [&](int i, int by) {
+        int j = i + by;
+        if (i < 0 || j < 0 || i >= lines.size() || j >= lines.size())
+            return;
+        lines.move(i, j);
+        changed = true;
+        fill(j);
+    };
+    QObject::connect(bNew, &QPushButton::clicked, &dlg, [&]() { editAt(lines.size()); });
+    QObject::connect(bEdit, &QPushButton::clicked, &dlg, [&]() { editAt(list->currentRow()); });
+    QObject::connect(bDelete, &QPushButton::clicked, &dlg, [&]() { deleteAt(list->currentRow()); });
+    QObject::connect(bUp, &QPushButton::clicked, &dlg, [&]() { moveAt(list->currentRow(), -1); });
+    QObject::connect(bDown, &QPushButton::clicked, &dlg, [&]() { moveAt(list->currentRow(), 1); });
+    // Y (Enter) on the list = Edit (New when the list is empty); a double-click too
+    auto editCurrent = [&]() { if (lines.isEmpty()) editAt(0); else editAt(list->currentRow()); };
+    for (int k : { int(Qt::Key_Return), int(Qt::Key_Enter) })
+    {
+        QShortcut *enter = new QShortcut(QKeySequence(k), list, nullptr, nullptr, Qt::WidgetShortcut);
+        QObject::connect(enter, &QShortcut::activated, &dlg, editCurrent);
+    }
+    QObject::connect(list, &QListWidget::itemDoubleClicked, &dlg, editCurrent);
+    // X (right-click) or the Delete key on a line = Delete
+    list->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(list, &QListWidget::customContextMenuRequested, &dlg, [&]() { deleteAt(list->currentRow()); });
+    QShortcut *del = new QShortcut(QKeySequence::Delete, list, nullptr, nullptr, Qt::WidgetShortcut);
+    QObject::connect(del, &QShortcut::activated, &dlg, [&]() { deleteAt(list->currentRow()); });
+ 
+    fill(0);
+    list->setFocus();
+    if (dlg.exec() != QDialog::Accepted || !changed)
+        return false;
+    if (!r36sMathFileSave(lines))
+    {
+        QMessageBox::warning(parent, "Math channels", "Could not write " + R36S_FILES_DIR + "log_setup.txt");
+        return false;
+    }
+    return true;
+}
+// ===== end R36S Math window =====
 
 class R36SCsvViewer : public QWidget
 {
@@ -4277,6 +4841,13 @@ protected:
         openLog(path);
         updateAll();
     }
+    
+        // X (right-click) anywhere in the viewer = Math window
+    void contextMenuEvent(QContextMenuEvent *e) override
+    {
+        e->accept();
+        openMath();
+    }
 
     void showEvent(QShowEvent *e) override
     {
@@ -4345,6 +4916,7 @@ protected:
         }
         else if (enter)                           openPicker();
         else if (key == Qt::Key_Space)            openLogList();
+        else if (key == Qt::Key_S || key == Qt::Key_M) openMath();   // R36S: FN+A = S        
         else if (key == Qt::Key_Plus || key == Qt::Key_Equal || key == Qt::Key_PageUp)
             zoom(1.0 / 1.5);
         else if (key == Qt::Key_Minus || key == Qt::Key_PageDown)
@@ -4493,6 +5065,31 @@ private:
         else
             openLog(path);
         lastNewest = logs.value(0);
+    }
+
+    // Math window: add / edit math channels on this log (shared with Logger Setup > Math)
+    void openMath()
+    {
+        pickMode = 0;
+        QString name;
+        if (!r36sCsvMathWindow(this, data(), pos, name))
+        {
+            updateAll();
+            return;
+        }
+        if (usingLive)
+            r36sCsvLive.recalc();
+        else if (!file.path.isEmpty())
+        {
+            QString path = file.path;      // a copy: r36sCsvLoad clears file first
+            r36sCsvLoad(path, file);
+        }
+        applyAssignments();
+        int k = data().names.indexOf(name);
+        if (k >= 0)
+            sel = k;                       // the new / edited channel is highlighted: Y to graph it
+        clampPos();
+        updateAll();
     }
 
     // Display values first (2 per graph, A then B), then anything picked by hand this session
@@ -6105,6 +6702,7 @@ static QString r36sControlsHtml()
             { "+ / -  or wheel","R2 / L2  or right stick", "Zoom in / out (the dotted line stays put)" },
             { "Click in setup", "A in setup",          "Pick the graph / side / colour / Accept / Cancel under the pointer" },
             { "Space",          "Select",              "Log list (also File > Open log)" },
+            { "S or M, or right-click", "FN + A, or X", "Math channels: add / edit / test (same list as Logger Setup > Math)" },    
             { "Esc",            "B",                   "Close the setup / log list" },
         } },
         { "Desktop 3: 2D / 3D graph", {
