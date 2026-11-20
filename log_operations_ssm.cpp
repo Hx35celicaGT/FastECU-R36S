@@ -155,6 +155,151 @@ struct R36SWarn { QChar op; double limit; };
 static QHash<QString, R36SWarn> r36sWarnings;
 static QStringList r36sMathInputIds;   // ids logged only because a math channel uses them
 
+// ===== R36S: Formula file - math channels per logging ECU ID =====
+// Math channels live in log_setups/<ECU ID>_Formula.txt (one file per ID, like the definition .xml),
+// so every setup for that ECU (Cruise, Tune, ...) and the CSV viewer share them.
+// One "Name | formula | unit" per line; # lines are notes.
+#include <QRegularExpression>
+static QString r36sLogId;   // ECU ID the logger uses (also kept in log_setups/last_id.txt for offline use)
+ 
+static QString r36sFormulaDir()
+{
+    QDir(R36S_FILES_DIR).mkpath("log_setups");
+    return QDir(R36S_FILES_DIR).filePath("log_setups");
+}
+ 
+// The ID to use: the one given, else the logger's, else the last one logged
+static QString r36sFormulaId(const QString &id = QString())
+{
+    QString s = id.trimmed().toUpper();
+    if (s.isEmpty())
+        s = r36sLogId;
+    if (s.isEmpty())
+    {
+        QFile f(QDir(r36sFormulaDir()).filePath("last_id.txt"));
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text))
+            s = QString::fromUtf8(f.readLine()).trimmed().toUpper();
+    }
+    s.remove(QRegularExpression("[^A-Z0-9]"));
+    return s.isEmpty() ? QString("NoID") : s;
+}
+ 
+static QString r36sFormulaPath(const QString &id = QString())
+{
+    return QDir(r36sFormulaDir()).filePath(r36sFormulaId(id) + "_Formula.txt");
+}
+ 
+// The math lines for an ID. Until that file exists, the old "math =" lines of log_setup.txt are used.
+static QStringList r36sFormulaLines(const QString &id = QString())
+{
+    QStringList out;
+    QString path = r36sFormulaPath(id);
+    bool old = !QFile::exists(path);
+    QFile f(old ? R36S_FILES_DIR + "log_setup.txt" : path);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+        return out;
+    while (!f.atEnd())
+    {
+        QString t = QString::fromUtf8(f.readLine()).trimmed();
+        if (t.isEmpty() || t.startsWith('#'))
+            continue;
+        bool isMath = t.contains('=') && t.section('=', 0, 0).trimmed().toLower() == "math";
+        if (isMath)
+            t = t.section('=', 1).trimmed();
+        else if (old)
+            continue;   // log_setup.txt: only its math lines
+        if (!t.isEmpty())
+            out << t;
+    }
+    return out;
+}
+ 
+static bool r36sFormulaSave(const QStringList &maths, const QString &id = QString())
+{
+    QFile f(r36sFormulaPath(id));
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+        return false;
+    QTextStream os(&f);
+    os << "# FastECU math channels for ECU ID " << r36sFormulaId(id) << "    Name | formula | unit\n";
+    os << "# Used by every log setup for this ID and by the CSV viewer (Logger Setup > Math, CSV viewer > Math channels)\n";
+    for (const QString &m : maths)
+        os << m << "\n";
+    return true;
+}
+ 
+// Add the lines whose names are not in the Formula file yet; returns how many were added
+static int r36sFormulaMerge(const QStringList &maths, const QString &id = QString())
+{
+    QStringList cur = r36sFormulaLines(id), names;
+    for (const QString &m : cur)
+        names << m.section('|', 0, 0).trimmed().toLower();
+    int added = 0;
+    for (const QString &m : maths)
+    {
+        QString n = m.section('|', 0, 0).trimmed().toLower();
+        if (n.isEmpty() || names.contains(n))
+            continue;
+        cur << m;
+        names << n;
+        added++;
+    }
+    if (added > 0 || !QFile::exists(r36sFormulaPath(id)))
+        r36sFormulaSave(cur, id);
+    return added;
+}
+ 
+// The ECU ID in a log's name, fastecu_<ID>_2026-11-20_14h07m00s.csv ("" for older logs without it)
+static QString r36sCsvLogId(const QString &path)
+{
+    static const QRegularExpression re("^fastecu_([A-Za-z0-9]+)_\\d{4}-\\d{2}-\\d{2}_");
+    QRegularExpressionMatch m = re.match(QFileInfo(path).fileName());
+    return m.hasMatch() ? m.captured(1).toUpper() : QString();
+}
+ 
+// Logging starts with this ECU ID: remember it, and move any "math =" lines of log_setup.txt
+// into its Formula file (so a math line typed into log_setup.txt by hand still works)
+static void r36sFormulaStart(const QString &ecuid)
+{
+    QString id = ecuid.trimmed().toUpper();
+    id.remove(QRegularExpression("[^A-Z0-9]"));
+    if (id.isEmpty())
+        return;
+    r36sLogId = id;
+    QFile lf(QDir(r36sFormulaDir()).filePath("last_id.txt"));
+    if (lf.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+        QTextStream(&lf) << id << "\n";
+ 
+    QString path = R36S_FILES_DIR + "log_setup.txt";
+    QStringList kept, maths;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+        return;
+    while (!f.atEnd())
+    {
+        QString raw = QString::fromUtf8(f.readLine());
+        while (raw.endsWith('\n') || raw.endsWith('\r'))
+            raw.chop(1);
+        QString t = raw.trimmed();
+        if (!t.startsWith('#') && t.contains('=') && t.section('=', 0, 0).trimmed().toLower() == "math")
+        {
+            maths << t.section('=', 1).trimmed();
+            continue;
+        }
+        kept << raw;
+    }
+    f.close();
+    if (maths.isEmpty())
+        return;
+    r36sFormulaMerge(maths, id);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+    {
+        QTextStream os(&f);
+        for (const QString &l : kept)
+            os << l << "\n";
+    }
+}
+// ===== end R36S Formula file =====
+
 void r36sResetMinMax()
 {
     r36sMinMax.clear();
@@ -1556,6 +1701,7 @@ void r36sApplyLogSetup(FileActions::LogValuesStructure *lv, const QString &proto
     QString setupPath = dir.filePath("log_setup.txt");
     if (!QFile::exists(setupPath))
         r36sWriteTemplate(setupPath, lv, protocol);
+        r36sFormulaStart(ecuid);   // R36S: math lines go to log_setups/<ECU ID>_Formula.txt
 
     QStringList display, logged, switches, notFound, notes;
     QList<QPair<QString, QString> > entries;   // (kind, key) in file order
@@ -1596,10 +1742,7 @@ void r36sApplyLogSetup(FileActions::LogValuesStructure *lv, const QString &proto
     }        
 
     // R36S: math channels must exist before display/log/warn names are matched
-    QStringList mathLines;
-    for (const QPair<QString, QString> &e : entries)
-        if (e.first == "math")
-            mathLines.append(e.second);
+    QStringList mathLines = r36sFormulaLines(ecuid);   // R36S: from log_setups/<ECU ID>_Formula.txt
     r36sMathBuild(lv, protocol, mathLines, notFound);
     r36sWarnings.clear();
 
@@ -2019,6 +2162,145 @@ static double r36sRawValue(const QByteArray &data, int offset, int length, const
 #include <QGuiApplication>
 #include <memory>
 
+// ===== R36S: number box - D-pad friendly number control =====
+// Up / Down change the digit left of the cursor ("I"); Left / Right pick the digit.
+//   7000 with the cursor after the 7 steps by 1000, after the first 0 by 100 ...
+// Right at the end adds a decimal place, Left at the end drops a trailing 0 decimal.
+// When the box gets focus the cursor goes to a handy digit (rpm 7000 -> hundreds, 14.7 -> ones, 0.5 -> tenths).
+// Any number can still be typed on the PC.
+#include <QKeyEvent>
+#include <QLineEdit>
+class R36SNumberBox : public QDoubleSpinBox
+{
+public:
+    explicit R36SNumberBox(QWidget *parent = nullptr) : QDoubleSpinBox(parent)
+    {
+        setDecimals(R36S_NUM_MAX_PLACES);
+        setRange(-99999, 999999);
+        setKeyboardTracking(false);
+        setToolTip("Up / Down: change the digit left of the cursor\n"
+                   "Left / Right: pick the digit   Right at the end: one more decimal");
+    }
+    // Show v with just the decimals it needs (0.0581 -> 4, 7000 -> 0)
+    void setNumber(double v)
+    {
+        places = 0;
+        while (places < R36S_NUM_MAX_PLACES &&
+               qAbs(v * std::pow(10.0, places) - std::round(v * std::pow(10.0, places))) > 1e-6)
+            places++;
+        setValue(v);
+        lineEdit()->setText(textFromValue(value()));
+    }
+    int places = 0;   // decimals shown
+ 
+protected:
+    static const int R36S_NUM_MAX_PLACES = 6;
+ 
+    QString textFromValue(double v) const override
+    {
+        return QString::number(v, 'f', places);
+    }
+    double valueFromText(const QString &text) const override
+    {
+        return text.trimmed().toDouble();
+    }
+    QValidator::State validate(QString &text, int &) const override
+    {
+        static const QRegularExpression ok("^-?\\d*\\.?\\d*$");
+        QString t = text.trimmed();
+        if (!ok.match(t).hasMatch())
+            return QValidator::Invalid;
+        bool good = false;
+        double v = t.toDouble(&good);
+        if (!good)
+            return QValidator::Intermediate;
+        return (v < minimum() || v > maximum()) ? QValidator::Intermediate : QValidator::Acceptable;
+    }
+ 
+    // Power of ten of the digit left of the cursor (cursor after '.', or at the start: the digit next to it)
+    int cursorPower() const
+    {
+        QString t = lineEdit()->text();
+        int dot = t.indexOf('.');
+        if (dot < 0) dot = t.size();
+        int c = lineEdit()->hasSelectedText() ? lineEdit()->selectionStart() + lineEdit()->selectedText().size()
+                                              : lineEdit()->cursorPosition();
+        int i = c - 1;
+        if (i >= 0 && i < t.size() && t.at(i) == '.') i--;
+        if (i < 0 || i >= t.size() || !t.at(i).isDigit())
+        {
+            i = 0;
+            while (i < t.size() && !t.at(i).isDigit()) i++;   // past a '-'
+        }
+        return i < dot ? dot - 1 - i : -(i - dot);
+    }
+    // Put the cursor just right of the digit with this power of ten
+    void putCursor(int power)
+    {
+        QString t = lineEdit()->text();
+        int dot = t.indexOf('.');
+        if (dot < 0) dot = t.size();
+        int first = (t.startsWith('-') ? 1 : 0);
+        int i = power >= 0 ? dot - 1 - power : dot - power;
+        i = qBound(first, i, t.size() - 1);
+        lineEdit()->deselect();
+        lineEdit()->setCursorPosition(i + 1);
+    }
+ 
+    void stepBy(int steps) override
+    {
+        int p = cursorPower();
+        double v = value() + steps * std::pow(10.0, p);
+        if (p < 0 && -p > places) places = -p;
+        setValue(qBound(minimum(), std::round(v * 1e6) / 1e6, maximum()));
+        lineEdit()->setText(textFromValue(value()));
+        putCursor(p);
+    }
+    StepEnabled stepEnabled() const override
+    {
+        return StepUpEnabled | StepDownEnabled;
+    }
+ 
+    void keyPressEvent(QKeyEvent *e) override
+    {
+        QString t = lineEdit()->text();
+        bool atEnd = lineEdit()->cursorPosition() >= t.size() && !lineEdit()->hasSelectedText();
+        if (e->key() == Qt::Key_Right && atEnd && places < R36S_NUM_MAX_PLACES)
+        {
+            places++;
+            lineEdit()->setText(textFromValue(value()));
+            lineEdit()->setCursorPosition(lineEdit()->text().size());
+            return;
+        }
+        if (e->key() == Qt::Key_Left && atEnd && places > 0 && t.endsWith('0'))
+        {
+            places--;
+            lineEdit()->setText(textFromValue(value()));
+            lineEdit()->setCursorPosition(lineEdit()->text().size());
+            return;
+        }
+        QDoubleSpinBox::keyPressEvent(e);
+        // never stop just after the '.', so every Left / Right press picks another digit
+        if (e->key() == Qt::Key_Left || e->key() == Qt::Key_Right)
+        {
+            QString n = lineEdit()->text();
+            int c = lineEdit()->cursorPosition();
+            if (!lineEdit()->hasSelectedText() && c > 0 && n.at(c - 1) == '.')
+                lineEdit()->setCursorPosition(e->key() == Qt::Key_Right ? qMin(c + 1, n.size()) : c - 1);
+        }
+    }
+    void focusInEvent(QFocusEvent *e) override
+    {
+        QDoubleSpinBox::focusInEvent(e);
+        // a handy digit: thousands step by 100, hundreds by 10, tens by 1, small numbers by their last digit
+        double a = qAbs(value());
+        int p = a >= 1000 ? 2 : a >= 100 ? 1 : a >= 10 ? 0 : -places;
+        QTimer::singleShot(0, this, [this, p]() { putCursor(p); });
+    }
+    void fixup(QString &) const override {}
+};
+// ===== end R36S number box =====
+
 static const int R36S_MATH_ROWS = 6;   // simple math channels on the Math tab
 
 
@@ -2061,12 +2343,70 @@ static void r36sSaveLogSetup(const QStringList &display, const QStringList &logg
     QTextStream os(&out);
     for (const QString &l : kept) os << l << "\n";
     os << "\n";
-    for (const QString &n : maths)    os << "math = " << n << "\n";   // first: display/log/warn can use them
+    r36sFormulaSave(maths);   // R36S: math channels go to log_setups/<ECU ID>_Formula.txt
     for (const QString &n : display)  os << "display = " << n << "\n";
     for (const QString &n : logged)   os << "log = " << n << "\n";
     for (const QString &n : switches) os << "switch = " << n << "\n";
     for (const QString &n : warns)    os << "warn = " << n << "\n";
 }
+
+// ===== R36S: other lines of log_setup.txt (CSV viewer quick views, hidden values) =====
+// The text after "kind =" of each such line, in file order
+static QStringList r36sSetupLinesOf(const QString &kind)
+{
+    QStringList out;
+    QFile f(QDir(R36S_FILES_DIR).filePath("log_setup.txt"));
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+        return out;
+    while (!f.atEnd())
+    {
+        QString line = QString::fromUtf8(f.readLine()).trimmed();
+        if (!line.startsWith('#') && line.contains('=') && line.section('=', 0, 0).trimmed().toLower() == kind)
+            out << line.section('=', 1).trimmed();
+    }
+    return out;
+}
+ 
+// Put these "kind =" lines (under their note line) at the end of log_setup.txt, in place of the old ones
+static bool r36sSetupLinesReplace(const QString &kind, const QStringList &values, const QString &note)
+{
+    QString path = QDir(R36S_FILES_DIR).filePath("log_setup.txt");
+    QStringList kept;
+    QFile f(path);
+    if (f.open(QIODevice::ReadOnly | QIODevice::Text))
+    {
+        while (!f.atEnd())
+        {
+            QString raw = QString::fromUtf8(f.readLine());
+            while (raw.endsWith('\n') || raw.endsWith('\r'))
+                raw.chop(1);
+            QString t = raw.trimmed();
+            if (t == note)
+                continue;
+            if (!t.startsWith('#') && t.contains('=') && t.section('=', 0, 0).trimmed().toLower() == kind)
+                continue;
+            kept << raw;
+        }
+        f.close();
+    }
+    while (!kept.isEmpty() && kept.last().trimmed().isEmpty())
+        kept.removeLast();
+    if (!values.isEmpty())
+    {
+        kept << "" << note;
+        for (const QString &v : values)
+            kept << kind + " = " + v;
+    }
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+        return false;
+    QTextStream os(&f);
+    for (const QString &l : kept)
+        os << l << "\n";
+    return true;
+}
+static const QString R36S_VIEW_NOTE = "# CSV viewer quick views (Edit > Quick views..., FN+Y)";
+static const QString R36S_HIDE_NOTE = "# CSV viewer: values hidden from the list (Edit > View values)";
+// ===== end R36S other lines of log_setup.txt =====
 
 // ===== R36S: save / open log setups (FastECU-Files/log_setups) =====
 // A setup holds the display / log / switch / warn / math lines of log_setup.txt.
@@ -2172,11 +2512,14 @@ static bool r36sWriteSetupFile(const QString &path, const QString &id, const QSt
     os << "# FastECU log setup " << QFileInfo(path).completeBaseName() << "\n";
     os << "# saved " << QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm") << "  ECU ID " << id << "\n";
     os << "# Open it from View > Logger Setup... > Open setup... (any ECU ID; values this ECU does not have are listed before it loads)\n\n";
-    for (const QString &n : maths)    os << "math = " << n << "\n";
+    Q_UNUSED(maths);   // R36S: math channels are in log_setups/<ECU ID>_Formula.txt, not in setups
     for (const QString &n : display)  os << "display = " << n << "\n";
     for (const QString &n : logged)   os << "log = " << n << "\n";
     for (const QString &n : switches) os << "switch = " << n << "\n";
     for (const QString &n : warns)    os << "warn = " << n << "\n";
+    // R36S: the CSV viewer's quick views and hidden values go with the setup
+    for (const QString &v : r36sSetupLinesOf("view"))     os << "view = " << v << "\n";
+    for (const QString &v : r36sSetupLinesOf("csv_hide")) os << "csv_hide = " << v << "\n";
     return true;
 }
  
@@ -2394,7 +2737,19 @@ static bool r36sLoadSetupFile(QWidget *parent, FileActions::LogValuesStructure *
         if (box.clickedButton() != load)
             return false;
     }
-    r36sSaveLogSetup(display, logged, switches, warns, maths);   // other lines in log_setup.txt (ports etc.) stay
+        r36sFormulaMerge(maths);   // R36S: an older setup's math lines join this ECU's Formula file
+    r36sSaveLogSetup(display, logged, switches, warns, r36sFormulaLines());   // other lines in log_setup.txt (ports etc.) stay
+    // R36S: the setup's CSV viewer quick views / hidden values (setups saved before they existed keep the current ones)
+    QStringList views, hides;
+    for (const QPair<QString, QString> &l : s.lines)
+    {
+        if (l.first == "view") views << l.second;
+        else if (l.first == "csv_hide") hides << l.second;
+    }
+    if (!views.isEmpty())
+        r36sSetupLinesReplace("view", views, R36S_VIEW_NOTE);
+    if (!hides.isEmpty())
+        r36sSetupLinesReplace("csv_hide", hides, R36S_HIDE_NOTE);  
     r36sLastSetup = QFileInfo(path).fileName();
     return true;
 }
@@ -2637,7 +2992,7 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
     mathLayout->addWidget(mathNote);
     if (!formulas.isEmpty())
     {
-        mathLayout->addWidget(new QLabel("Made on the PC (edit log_setup.txt to change):"));
+        mathLayout->addWidget(new QLabel("Formulas (edit in CSV viewer > Math channels, or log_setups/" + r36sFormulaId(ecuid) + "_Formula.txt):"));
         QListWidget *fl = new QListWidget;
         fl->setSelectionMode(QAbstractItemView::NoSelection);
         fl->setFocusPolicy(Qt::NoFocus);
@@ -2666,7 +3021,7 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
     QWidget *displayTab = new QWidget;
     QFormLayout *form = new QFormLayout(displayTab);
     QList<QComboBox*> boxes, warnOps;
-    QList<QDoubleSpinBox*> warnLimits;
+    QList<R36SNumberBox*> warnLimits;
     QStringList startMath = mathNames();
     for (int i = 0; i < R36S_MAX_DISPLAY; i++)
     {
@@ -2683,10 +3038,7 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
         op->addItems({ "off", "<", ">" });
         r36sNarrowCombo(op, 3);
         op->setToolTip("Box turns red while the value is below (<) or above (>) the limit");
-        QDoubleSpinBox *limit = new QDoubleSpinBox;
-        limit->setRange(-9999.99, 99999.99);
-        limit->setDecimals(2);
-        limit->setSingleStep(1);
+        R36SNumberBox *limit = new R36SNumberBox;   // R36S: Up/Down change the digit at the cursor
         limit->setFixedWidth(95);
 
         QWidget *row = new QWidget;
@@ -2703,14 +3055,14 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
     // Show the warning of the value now in box i
     auto loadWarn = [boxes, warnOps, warnLimits, warnByName](int i) {
         QComboBox *op = warnOps.at(i);
-        QDoubleSpinBox *limit = warnLimits.at(i);
+        R36SNumberBox *limit = warnLimits.at(i);
         QSignalBlocker b1(op), b2(limit);
         bool has = boxes.at(i)->currentIndex() > 0;
         QHash<QString, R36SWarn>::const_iterator w = warnByName->constFind(boxes.at(i)->currentText());
         if (has && w != warnByName->constEnd())
         {
             op->setCurrentIndex(w.value().op == '<' ? 1 : 2);
-            limit->setValue(w.value().limit);
+            limit->setNumber(w.value().limit);
         }
         else
             op->setCurrentIndex(0);
@@ -3672,7 +4024,7 @@ void MainWindow::log_to_file(){
             QString log_file_name = configValues->datalog_files_directory;
             if (configValues->datalog_files_directory.at(configValues->datalog_files_directory.length() - 1) != '/')
                 log_file_name.append("/");
-            log_file_name.append("fastecu_" + dateTimeString + ".csv");
+            log_file_name.append("fastecu_" + (r36sLogId.isEmpty() ? QString() : r36sLogId + "_") + dateTimeString + ".csv");   // R36S: ECU ID in the name
 
             datalog_file.setFileName(log_file_name);
             if (!datalog_file.open(QIODevice::WriteOnly)) {
@@ -3985,62 +4337,16 @@ QString r36sSetValueDialog(QWidget *parent, QTableWidget *table, bool *ok)
 // round. A math channel that was recorded in the log is worked out again from its inputs when
 // they are all in the log (an edited formula shows straight away); if not, the recorded column stays.
  
-// The "math =" lines of log_setup.txt (the text after "math ="), in file order
-static QStringList r36sMathFileLines()
+// The math lines for a CSV log: the Formula file of the ECU ID in its name
+// (older logs without an ID: the logger's ID, else the last one logged)
+static QStringList r36sMathFileLines(const QString &logPath)
 {
-    QStringList out;
-    QFile f(R36S_FILES_DIR + "log_setup.txt");
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
-        return out;
-    while (!f.atEnd())
-    {
-        QString line = QString::fromUtf8(f.readLine()).trimmed();
-        if (line.startsWith('#') || !line.contains('='))
-            continue;
-        if (line.section('=', 0, 0).trimmed().toLower() == "math")
-            out << line.section('=', 1).trimmed();
-    }
-    return out;
+    return r36sFormulaLines(r36sCsvLogId(logPath));
 }
  
-// Write the math lines back to log_setup.txt. Every other line stays as it is; the math lines
-// go where the first one was (or above the display / log lines).
-static bool r36sMathFileSave(const QStringList &maths)
+static bool r36sMathFileSave(const QStringList &maths, const QString &logPath)
 {
-    QString path = R36S_FILES_DIR + "log_setup.txt";
-    QStringList kept;
-    int at = -1;
-    QFile f(path);
-    if (f.open(QIODevice::ReadOnly | QIODevice::Text))
-    {
-        while (!f.atEnd())
-        {
-            QString raw = QString::fromUtf8(f.readLine());
-            while (raw.endsWith('\n') || raw.endsWith('\r'))
-                raw.chop(1);
-            QString t = raw.trimmed();
-            QString kind = (!t.startsWith('#') && t.contains('=')) ? t.section('=', 0, 0).trimmed().toLower() : QString();
-            if (kind == "math")
-            {
-                if (at < 0) at = kept.size();
-                continue;
-            }
-            if (at < 0 && (kind == "display" || kind == "log" || kind == "switch" || kind == "warn"))
-                at = kept.size();
-            kept << raw;
-        }
-        f.close();
-    }
-    if (at < 0)
-        at = kept.size();
-    for (int i = maths.size() - 1; i >= 0; i--)
-        kept.insert(at, "math = " + maths.at(i));
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
-        return false;
-    QTextStream os(&f);
-    for (const QString &l : kept)
-        os << l << "\n";
-    return true;
+    return r36sFormulaSave(maths, r36sCsvLogId(logPath));
 }
  
 // One math line as the CSV viewer works it out
@@ -4166,7 +4472,7 @@ struct R36SCsvData
     {
         names = names.mid(0, baseCols);
         QStringList why;
-        calc = r36sCsvMathPlan(r36sMathFileLines(), names, why);
+        calc = r36sCsvMathPlan(r36sMathFileLines(path), names, why);
         cols.resize(names.size());
         lo.resize(baseCols);
         hi.resize(baseCols);
@@ -4711,13 +5017,20 @@ static bool r36sMathEdit(QWidget *parent, QString &line, const QStringList &name
     }
     QPushButton *removeLast = new QPushButton("Remove last");
     signRow->addWidget(removeLast);
-    QComboBox *number = new QComboBox;   // common numbers; any number can be typed on the PC
-    number->setEditable(true);
-    number->addItems(QStringList() << "14.7" << "100" << "1000" << "2" << "0.5" << "60" << "1.8" << "32"
-                                   << "0.0581" << "6.89476" << "14.696" << "9.765" << "1" << "10");
+    R36SNumberBox *number = new R36SNumberBox;   // R36S: Up/Down change the digit at the cursor; any number can be typed on the PC
+    number->setRange(0, 999999);
+    number->setNumber(14.7);
+    QComboBox *presets = new QComboBox;   // common numbers: picking one puts it in the number box
+    presets->addItems(QStringList() << "14.7" << "100" << "1000" << "2" << "0.5" << "60" << "1.8" << "32"
+                                    << "0.0581" << "6.89476" << "14.696" << "9.765" << "1" << "10");
+    r36sNarrowCombo(presets, 6);
+    QObject::connect(presets, QOverload<int>::of(&QComboBox::activated), number, [number, presets](int) {
+        number->setNumber(presets->currentText().toDouble());
+    });
     QPushButton *addNumber = new QPushButton("Add number");
     QHBoxLayout *numberRow = new QHBoxLayout;
     numberRow->addWidget(number, 1);
+    numberRow->addWidget(presets);
     numberRow->addWidget(addNumber);
     QComboBox *unit = new QComboBox;
     unit->setEditable(true);
@@ -4776,9 +5089,8 @@ static bool r36sMathEdit(QWidget *parent, QString &line, const QStringList &name
         if (valueBox->currentIndex() >= 0) add("[" + valueBox->currentText() + "]");
     });
     QObject::connect(addNumber, &QPushButton::clicked, &dlg, [=]() {
-        bool ok = false;
-        number->currentText().trimmed().toDouble(&ok);
-        if (ok) add(number->currentText().trimmed());
+        number->interpretText();   // a number typed on the PC
+        add(number->text().trimmed());
     });
     for (QPushButton *b : signButtons)
         QObject::connect(b, &QPushButton::clicked, &dlg, [=]() { add(b->property("token").toString()); });
@@ -4837,13 +5149,14 @@ static bool r36sMathEdit(QWidget *parent, QString &line, const QStringList &name
 // Returns true when the math lines were changed and saved; lastName = the one last added / edited.
 static bool r36sCsvMathWindow(QWidget *parent, const R36SCsvData &d, int row, QString &lastName)
 {
-    QStringList lines = r36sMathFileLines();
+    QStringList lines = r36sMathFileLines(d.path);
     const QStringList base = d.names.mid(0, d.baseCols);
  
     QDialog dlg(parent);
-    dlg.setWindowTitle("Math channels");
+    dlg.setWindowTitle("Math channels - " + r36sFormulaId(r36sCsvLogId(d.path)));
     QVBoxLayout *lay = new QVBoxLayout(&dlg);
-    QLabel *about = new QLabel("The same math channels as Logger Setup > Math. Saved here, they show in this "
+    QLabel *about = new QLabel("The same math channels as Logger Setup > Math, kept per ECU ID in log_setups/" +
+    r36sFormulaId(r36sCsvLogId(d.path)) + "_Formula.txt. Saved here, they show in this "
                                "viewer now and in the logger the next time Logging starts.");
     about->setWordWrap(true);
     lay->addWidget(about);
@@ -5021,9 +5334,9 @@ static bool r36sCsvMathWindow(QWidget *parent, const R36SCsvData &d, int row, QS
     list->setFocus();
     if (dlg.exec() != QDialog::Accepted || !changed)
         return false;
-    if (!r36sMathFileSave(lines))
+    if (!r36sMathFileSave(lines, d.path))
     {
-        QMessageBox::warning(parent, "Math channels", "Could not write " + R36S_FILES_DIR + "log_setup.txt");
+        QMessageBox::warning(parent, "Math channels", "Could not write " + r36sFormulaPath(r36sCsvLogId(d.path)));
         return false;
     }
     return true;
@@ -5467,6 +5780,207 @@ static QColor r36sTableColor(double v, double lo, double hi)
 }
 // ===== end R36S table view helpers =====
 
+// ===== R36S: CSV viewer quick views (Edit > Quick views..., FN+Y = the next one) =====
+// A quick view = which values are on which graph (side A / B, colour) and whether the table
+// view is on. Kept in log_setup.txt as
+//     view = Fuel | table | 1A0 Engine Speed ; 1B3 A/F Correction #1 ; 2A1 Wideband Lambda (AEM)
+// and saved with each log setup (Logger Setup > Save setup), so Cruise_01 and Tune_01 each have
+// their own. FN+Y steps through them; after the last one it goes back to the display values.
+struct R36SQuickView
+{
+    QString name;
+    bool table = false;
+    QList<QPair<QString, R36SCsvPick> > picks;   // log value name -> graph / side / colour
+};
+ 
+static QList<R36SQuickView> r36sQuickViews()
+{
+    QList<R36SQuickView> out;
+    for (const QString &l : r36sSetupLinesOf("view"))
+    {
+        QStringList p = l.split('|');
+        R36SQuickView v;
+        v.name = p.value(0).trimmed();
+        v.table = p.value(1).trimmed().toLower() == "table";
+        for (const QString &e : p.value(2).split(';', Qt::SkipEmptyParts))
+        {
+            QString t = e.trimmed();             // "1A0 Engine Speed": graph, side, colour, name
+            if (t.size() < 5 || !t.at(0).isDigit() || !t.at(2).isDigit() || t.at(3) != ' ')
+                continue;
+            R36SCsvPick pk { t.at(0).digitValue(), t.at(1).toUpper() == QChar('B') ? 'B' : 'A', t.at(2).digitValue() };
+            if (pk.graph >= 1 && pk.graph <= 4)
+                v.picks << qMakePair(t.mid(4).trimmed(), pk);
+        }
+        if (!v.name.isEmpty())
+            out << v;
+    }
+    return out;
+}
+ 
+static bool r36sQuickViewsSave(const QList<R36SQuickView> &views)
+{
+    QStringList lines;
+    for (const R36SQuickView &v : views)
+    {
+        QStringList parts;
+        for (const QPair<QString, R36SCsvPick> &e : v.picks)
+            parts << QString("%1%2%3 %4").arg(e.second.graph).arg(QChar(e.second.side)).arg(e.second.color).arg(e.first);
+        lines << v.name + " | " + (v.table ? "table" : "graphs") + " | " + parts.join(" ; ");
+    }
+    return r36sSetupLinesReplace("view", lines, R36S_VIEW_NOTE);
+}
+ 
+static bool r36sQuickViewFind(const QString &name, R36SQuickView &out)
+{
+    for (const R36SQuickView &v : r36sQuickViews())
+        if (v.name.compare(name, Qt::CaseInsensitive) == 0)
+        {
+            out = v;
+            return true;
+        }
+    return false;
+}
+ 
+// Edit > Quick views...: Open / Save current as new / Replace with current / Rename / Delete.
+// current = the graphs on screen now, tableOn = the table view is on, active = the view in use.
+// Changes are saved straight away. Returns the view to open ("" = none).
+static QString r36sCsvQuickViewsWindow(QWidget *parent, const QList<QPair<QString, R36SCsvPick> > &current,
+                                       bool tableOn, const QString &active)
+{
+    QList<R36SQuickView> views = r36sQuickViews();
+    QString open;
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Quick views");
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QLabel *about = new QLabel("A quick view keeps which values are on which graph (side, colour) and whether the "
+                               "table view is on. FN+Y steps through them. They are saved with the log setup "
+                               "(Logger Setup > Save setup), so each setup has its own.");
+    about->setWordWrap(true);
+    lay->addWidget(about);
+    QListWidget *list = new QListWidget;
+    lay->addWidget(list, 1);
+    QHBoxLayout *row = new QHBoxLayout;
+    QPushButton *bOpen = new QPushButton("Open");
+    QPushButton *bNew = new QPushButton("Save current as new");
+    QPushButton *bReplace = new QPushButton("Replace with current");
+    QPushButton *bRename = new QPushButton("Rename");
+    QPushButton *bDelete = new QPushButton("Delete");
+    for (QPushButton *b : { bOpen, bNew, bReplace, bRename, bDelete })
+    {
+        b->setAutoDefault(false);
+        row->addWidget(b);
+    }
+    lay->addLayout(row);
+    QLabel *keys = new QLabel("On the list: Y (Enter) = Open, X (right-click / Delete) = Delete.  "
+                              "Select (Space) = press the highlighted button.  B (Esc) = Close");
+    keys->setWordWrap(true);
+    lay->addWidget(keys);
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    lay->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+ 
+    auto fill = [&](int sel) {
+        list->clear();
+        for (const R36SQuickView &v : views)
+            new QListWidgetItem(v.name + (v.name.compare(active, Qt::CaseInsensitive) == 0 ? "   (on screen)" : QString()) +
+                                QString("\n      %1 value%2 on the graphs%3").arg(v.picks.size())
+                                    .arg(v.picks.size() == 1 ? "" : "s").arg(v.table ? ", table view on" : ""), list);
+        if (views.isEmpty())
+            new QListWidgetItem("(none yet: put values on the graphs, then Save current as new)", list);
+        list->setCurrentRow(qBound(0, sel, qMax(0, list->count() - 1)));
+        for (QPushButton *b : { bOpen, bReplace, bRename, bDelete })
+            b->setEnabled(!views.isEmpty());
+    };
+    // A name from the on-screen keyboard (a real keyboard types too); "" = cancelled or not usable
+    auto askName = [&](const QString &start, int self) {
+        QString t = start;
+        if (!r36sKeyboardText(&dlg, "Quick view name", t))
+            return QString();
+        t.remove('|').remove(';');
+        t = t.simplified();
+        for (int i = 0; i < views.size(); i++)
+            if (i != self && views.at(i).name.compare(t, Qt::CaseInsensitive) == 0)
+            {
+                QMessageBox::information(&dlg, "Quick views", "There is already a quick view called " + t + ".");
+                return QString();
+            }
+        return t;
+    };
+    auto ask = [&](const QString &text) {
+        QMessageBox q(QMessageBox::Question, "Quick views", text + "\n\nY (Enter) = Yes    B (Esc) = No",
+                      QMessageBox::Yes | QMessageBox::No, &dlg);
+        q.setDefaultButton(QMessageBox::Yes);
+        return q.exec() == QMessageBox::Yes;
+    };
+    auto openAt = [&](int i) {
+        if (i < 0 || i >= views.size()) return;
+        open = views.at(i).name;
+        dlg.accept();
+    };
+    QObject::connect(bOpen, &QPushButton::clicked, &dlg, [&]() { openAt(list->currentRow()); });
+    QObject::connect(bNew, &QPushButton::clicked, &dlg, [&]() {
+        if (current.isEmpty())
+        {
+            QMessageBox::information(&dlg, "Quick views", "Put some values on the graphs first (Y on a value).");
+            return;
+        }
+        QString name = askName(QString("View %1").arg(views.size() + 1), -1);
+        if (name.isEmpty()) return;
+        R36SQuickView v;
+        v.name = name;
+        v.table = tableOn;
+        v.picks = current;
+        views << v;
+        r36sQuickViewsSave(views);
+        fill(views.size() - 1);
+    });
+    QObject::connect(bReplace, &QPushButton::clicked, &dlg, [&]() {
+        int i = list->currentRow();
+        if (i < 0 || i >= views.size() || current.isEmpty()) return;
+        if (!ask("Replace " + views.at(i).name + " with the graphs on screen now?")) return;
+        views[i].picks = current;
+        views[i].table = tableOn;
+        r36sQuickViewsSave(views);
+        fill(i);
+    });
+    QObject::connect(bRename, &QPushButton::clicked, &dlg, [&]() {
+        int i = list->currentRow();
+        if (i < 0 || i >= views.size()) return;
+        QString name = askName(views.at(i).name, i);
+        if (name.isEmpty()) return;
+        views[i].name = name;
+        r36sQuickViewsSave(views);
+        fill(i);
+    });
+    auto deleteAt = [&](int i) {
+        if (i < 0 || i >= views.size()) return;
+        if (!ask("Delete the quick view " + views.at(i).name + "?")) return;
+        views.removeAt(i);
+        r36sQuickViewsSave(views);
+        fill(i);
+    };
+    QObject::connect(bDelete, &QPushButton::clicked, &dlg, [&]() { deleteAt(list->currentRow()); });
+    for (int k : { int(Qt::Key_Return), int(Qt::Key_Enter) })
+    {
+        QShortcut *s = new QShortcut(QKeySequence(k), list, nullptr, nullptr, Qt::WidgetShortcut);
+        QObject::connect(s, &QShortcut::activated, &dlg, [&]() { openAt(list->currentRow()); });
+    }
+    QObject::connect(list, &QListWidget::itemDoubleClicked, &dlg, [&]() { openAt(list->currentRow()); });
+    list->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(list, &QListWidget::customContextMenuRequested, &dlg, [&]() { deleteAt(list->currentRow()); });
+    QShortcut *del = new QShortcut(QKeySequence::Delete, list, nullptr, nullptr, Qt::WidgetShortcut);
+    QObject::connect(del, &QShortcut::activated, &dlg, [&]() { deleteAt(list->currentRow()); });
+ 
+    int start = 0;
+    for (int i = 0; i < views.size(); i++)
+        if (views.at(i).name.compare(active, Qt::CaseInsensitive) == 0) start = i;
+    fill(start);
+    list->setFocus();
+    dlg.resize(560, 360);
+    dlg.exec();
+    return open;
+}
+// ===== end R36S quick views =====
 class R36SCsvViewer : public QWidget
 {
 public:
@@ -5548,6 +6062,9 @@ public:
     void showTableCycle() { cycleTable(); }
     void showTableViews() { openTableViews(); }
     void tableSent() { tableArrived(); }
+    // Edit > Quick views... / Next quick view
+    void showQuickViews() { openQuickViews(); }
+    void showNextQuickView() { nextQuickView(); }    
 
     // A live row arrived (called from r36sCsvLiveRow)
     void liveRowAdded(int dropped)
@@ -5666,6 +6183,8 @@ protected:
         else if (enter)                           openPicker();
         else if (key == Qt::Key_Space)            openLogList();
         else if (key == Qt::Key_S || key == Qt::Key_M) openMath();   // R36S: FN+A = S
+        else if (key == Qt::Key_Q || (key == Qt::Key_J && (e->modifiers() & Qt::ControlModifier)))
+            nextQuickView();         
         else if (key == Qt::Key_T || (key == Qt::Key_I && (e->modifiers() & Qt::ControlModifier)))
             cycleTable();          
         else if (key == Qt::Key_V || (key == Qt::Key_H && (e->modifiers() & Qt::ControlModifier)))
@@ -5691,7 +6210,8 @@ private:
     int tableMode = 0;           // table view: 0 off, 1 table + graph 1, 2 whole table (FN+B)
     int tCol0 = 0, tRow0 = 0;    // table view: first column / row in the window
     QRect tableRect;             // table view: where it was drawn last
-    R36SCsvPair tPair;           // table view: the log values on the table's axes    
+    R36SCsvPair tPair;           // table view: the log values on the table's axes
+    QString viewName;            // quick view on screen ("" = the display values)     
     int viewStart = 0;           // saved log: first row at the left edge (the dotted line is pos, anywhere in the window)
     int plotLeft = 0, plotWidth = 0;   // where the graphs were drawn last (for clicks)
     QVector<int> graph;          // per column: 0 = not shown, 1-4 = graph
@@ -5825,6 +6345,59 @@ private:
         lastNewest = logs.value(0);
     }
 
+    // ---- R36S: quick views ----
+    // The graphs on screen now, as a quick view
+    QList<QPair<QString, R36SCsvPick> > currentPicks() const
+    {
+        QList<QPair<QString, R36SCsvPick> > out;
+        const R36SCsvData &d = data();
+        for (int k = 0; k < d.names.size() && k < graph.size(); k++)
+            if (graph.at(k) > 0)
+                out << qMakePair(d.names.at(k), R36SCsvPick{ graph.at(k), side.value(k, 'A'), color.value(k, 0) });
+        return out;
+    }
+ 
+    // Put a quick view on screen ("" = back to the display values)
+    void applyQuickView(const QString &name)
+    {
+        pickMode = 0;
+        viewName = name;
+        r36sCsvPicks.clear();                    // the view decides the graphs; picks made after it still count
+        R36SQuickView qv;
+        if (!name.isEmpty() && r36sQuickViewFind(name, qv))
+            tableMode = qv.table && r36sCsvTable.valid() ? 1 : 0;
+        if (tableMode)
+            ensurePair(false);                   // the table's saved axes
+        applyAssignments();
+        updateAll();
+    }
+ 
+    // FN+Y (Ctrl+J) / Q: the next quick view; after the last one, back to the display values
+    void nextQuickView()
+    {
+        QList<R36SQuickView> views = r36sQuickViews();
+        if (views.isEmpty())
+        {
+            QMessageBox::information(this, "Quick views", "No quick views yet: put values on the graphs, then "
+                                                          "Edit > Quick views... > Save current as new.");
+            return;
+        }
+        int at = -1;
+        for (int i = 0; i < views.size(); i++)
+            if (views.at(i).name.compare(viewName, Qt::CaseInsensitive) == 0) at = i;
+        applyQuickView(at + 1 < views.size() ? views.at(at + 1).name : QString());
+    }
+ 
+    // Edit > Quick views...
+    void openQuickViews()
+    {
+        pickMode = 0;
+        QString open = r36sCsvQuickViewsWindow(this, currentPicks(), tableMode != 0, viewName);
+        if (!open.isEmpty())
+            applyQuickView(open);
+        else
+            updateAll();
+    }
     // Up / down in the list: to the next shown value (hidden ones are skipped)
     void stepSel(int by)
     {
@@ -5898,6 +6471,24 @@ private:
             for (int k = 0; k < n && k < count; k++)
                 show << k;
         }
+
+        R36SQuickView qv;
+        if (!viewName.isEmpty() && r36sQuickViewFind(viewName, qv))
+        {
+            // R36S: a quick view (FN+Y) picks the graphs in place of the display values
+            for (const QPair<QString, R36SCsvPick> &e : qv.picks)
+                for (int k = 0; k < n; k++)
+                    if (d.names.at(k).compare(e.first, Qt::CaseInsensitive) == 0)
+                    {
+                        graph[k] = e.second.graph;
+                        side[k] = e.second.side;
+                        color[k] = e.second.color;
+                    }
+        }
+        else
+
+
+
         for (int i = 0; i < show.size() && i < 6; i++)
         {
             graph[show.at(i)] = i / 2 + 1;
@@ -5981,6 +6572,8 @@ private:
         QString name = d.path.isEmpty() ? QString("No logs in %1datalogs").arg(R36S_FILES_DIR)
                                         : QFileInfo(d.path).fileName();
         QString text = name.toHtmlEscaped();
+        // R36S: the quick view on screen (DefaultView = the display values, no quick view)
+        text += "&nbsp;&nbsp;&middot;&nbsp;&nbsp;<b>" + (viewName.isEmpty() ? QString("DefaultView") : viewName.toHtmlEscaped()) + "</b>";
         if (d.rows() > 1)
         {
             double t0 = d.t0, span = d.time.last() - t0;
@@ -6114,8 +6707,8 @@ private:
         QFontMetrics fm(p.font());
         const int fh = fm.height();
         p.setPen(palette().mid().color());
-        p.drawLine(area.left(), area.bottom(), area.right(), area.bottom());
-        QRect head(area.x() + 4, area.y() + 1, area.width() - 8, fh + 2);
+        p.drawLine(area.left(), area.top(), area.right(), area.top());
+        QRect head(area.x() + 4, area.y() + 2, area.width() - 8, fh + 2);
         QRect body = area.adjusted(2, fh + 5, -2, -3);
  
         auto colOf = [&d](const QString &n) {
@@ -6366,11 +6959,11 @@ private:
         tableRect = QRect();
         if (tableMode && r36sCsvTable.valid())
         {
-            int th = tableMode == 2 ? r.height() : r.height() * 62 / 100;
-            tableRect = QRect(r.x(), r.y(), r.width(), th);
+            int th = r.height() * 62 / 100;
+            tableRect = QRect(r.x(), r.bottom() - th + 1, r.width(), th);
             paintTable(p, tableRect);
             p.setFont(small);
-            r.setTop(tableRect.bottom() + 1);
+            r.setBottom(tableRect.top() - 1);
             if (r.height() < 40)
                 return;
         }
@@ -7614,6 +8207,17 @@ static QWidget *r36sDesktopOverlay()
                         edit->addSeparator();
             QAction *tableView = edit->addAction("Table view on / off   (FN+B)");
             QAction *tableViews = edit->addAction("Table views...");
+                        edit->addSeparator();
+            QAction *quickViews = edit->addAction("Quick views...");
+            QAction *nextView = edit->addAction("Next quick view   (FN+Y)");
+            QObject::connect(quickViews, &QAction::triggered, quickViews, []() {
+                if (r36sCsvViewer)
+                    r36sCsvViewer->showQuickViews();
+            });
+            QObject::connect(nextView, &QAction::triggered, nextView, []() {
+                if (r36sCsvViewer)
+                    r36sCsvViewer->showNextQuickView();
+            });
             QObject::connect(tableView, &QAction::triggered, tableView, []() {
                 if (r36sCsvViewer)
                     r36sCsvViewer->showTableCycle();
@@ -7856,12 +8460,13 @@ static QString r36sControlsHtml()
             { "S",              "FN + A",              "Set value  ( =  +  -  x  / )" },
             { "Ctrl+H",         "FN + X",              "Interpolate horizontal" },
             { "Ctrl+J",         "FN + Y",              "Interpolate vertical" },
+            { "Ctrl+J or Q",    "FN + Y",              "Next quick view (saved graph layouts: Edit > Quick views...); after the last one, the display values" },
             { "Ctrl+I",         "FN + B",              "Interpolate both ways" },
             { "Ctrl+C / Ctrl+V","-",                   "Copy / paste the selected cells" },
             { "Ctrl+Z",         "FN + Select",         "Undo the last map edit, again for the one before (Edit > Undo map edit)" },            
             { "Ctrl+Z",         "FN + Select",         "Undo the last map edit, again for the one before (Edit > Undo map edit)" },            
             { "F6",             "FN + D-pad up",       "Send this map to the 2D / 3D graph" },
-            { "F7",             "FN + D-pad left",     "Send its X axis to the 2D graph" },
+            { "F7",             "FN + D-pad left",     "Send this map to the 2D / 3D graph (X axis to 2D: the map's menu)" },
 { "F8",             "FN + D-pad right",    "Send this map to the CSV viewer's table view (Y axis to 2D: the map's menu)" },            
             { "F9",             "FN + D-pad down",     "Copy Table (whole table with its headers)" },
             { "Click the map's top-left icon", "A on that icon", "Window menu: Copy / Paste Table, Send To graph" },
