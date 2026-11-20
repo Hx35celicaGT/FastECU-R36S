@@ -377,7 +377,7 @@ MainWindow::MainWindow(QString peerAddress, QString peerPassword, QWidget *paren
         static const R36SMapKey r36sMapKeys[] = {
             { "F6", "Send To 2D/3D Graph" },
             { "F7", "Send X axis To 2D Graph" },
-            { "F8", "Send Y axis To 2D Graph" },
+            { "F8", "Send To CSV Viewer" },              // R36S: Y axis to 2D: the map window's menu
             { "F9", "Copy Table" },
         };
         for (const R36SMapKey &k : r36sMapKeys)

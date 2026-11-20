@@ -5215,6 +5215,258 @@ static bool r36sCsvViewValues(QWidget *parent, const QStringList &names, QString
 }
 // ===== end R36S View values =====
 
+// ===== R36S: table view in the CSV viewer (map: Send To CSV Viewer, F8 = FN + D-pad right) =====
+// A copy of a map, taken when it is sent (it does not follow later edits, like Send To Graph).
+// The CSV viewer draws it above graph 1 with a dot where the log is at the dotted line, a fading
+// trail of the last 2 s, and the value read between the cells. Which log value goes on each axis
+// is asked the first time and kept per table in FastECU-Files/csv_tables.txt:
+//     table = Base Timing Primary | x = Engine Speed | y = Engine Load (Relative)
+struct R36SCsvTable
+{
+    QString title, xName, yName, zName;
+    QVector<double> x, y;              // axis values (an axis with one value = not there)
+    QStringList xText, yText;          // axis labels as the map shows them
+    bool xNum = false, yNum = false;   // the axis holds numbers (not just labels)
+    QVector<QVector<double> > z;       // z[row][col]
+    int dec = 2;                       // decimals the map shows
+    bool valid() const { return !z.isEmpty() && !z.first().isEmpty(); }
+    bool useX() const { return x.size() > 1; }
+    bool useY() const { return y.size() > 1; }
+    bool oneRow() const { return !(useX() && useY()); }          // MAF scaling and other one-row tables
+    // one-row tables: the axis, its labels and the values, whichever way the map holds them
+    const QVector<double> &axis1() const { return useX() ? x : y; }
+    const QStringList &text1() const { return useX() ? xText : yText; }
+    bool num1() const { return useX() ? xNum : yNum; }
+    int n1() const { return useX() ? z.value(0).size() : z.size(); }
+    double v1(int i) const { return useX() ? z.value(0).value(i) : z.value(i).value(0); }
+};
+static R36SCsvTable r36sCsvTable;
+ 
+struct R36SCsvPair { QString x, y; };     // log value names on the table's X and Y axis
+ 
+static QMap<QString, R36SCsvPair> r36sCsvTablePairs()
+{
+    QMap<QString, R36SCsvPair> out;
+    QFile f(R36S_FILES_DIR + "csv_tables.txt");
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+        return out;
+    while (!f.atEnd())
+    {
+        QString line = QString::fromUtf8(f.readLine()).trimmed();
+        if (line.startsWith('#') || line.section('=', 0, 0).trimmed().toLower() != "table")
+            continue;
+        QStringList parts = line.section('=', 1).split('|');
+        QString name = parts.value(0).trimmed();
+        R36SCsvPair p;
+        for (int i = 1; i < parts.size(); i++)
+        {
+            QString k = parts.at(i).section('=', 0, 0).trimmed().toLower(), v = parts.at(i).section('=', 1).trimmed();
+            if (k == "x") p.x = v;
+            else if (k == "y") p.y = v;
+        }
+        if (!name.isEmpty())
+            out.insert(name, p);
+    }
+    return out;
+}
+ 
+static bool r36sCsvTablePairsSave(const QMap<QString, R36SCsvPair> &pairs)
+{
+    QFile f(R36S_FILES_DIR + "csv_tables.txt");
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+        return false;
+    QTextStream os(&f);
+    os << "# CSV viewer table view: which log value goes on each axis of a table (Edit > Table views...)\n";
+    for (auto it = pairs.constBegin(); it != pairs.constEnd(); ++it)
+    {
+        os << "table = " << it.key();
+        if (!it.value().x.isEmpty()) os << " | x = " << it.value().x;
+        if (!it.value().y.isEmpty()) os << " | y = " << it.value().y;
+        os << "\n";
+    }
+    return true;
+}
+ 
+// The log value that best fits an axis name ("Engine Speed (RPM)" -> Engine Speed): most words shared
+static int r36sCsvGuessColumn(const QString &axisName, const QStringList &names)
+{
+    QString a = axisName.toLower();
+    QStringList words = a.section('(', 0, 0).split(QRegularExpression("[^a-z0-9#]+"), Qt::SkipEmptyParts);
+    if (a.contains("rpm")) words << "engine" << "speed";
+    if (a.contains("maf") || a.contains("airflow")) words << "mass" << "airflow";
+    if (a.contains("volt")) words << "voltage";
+    int best = -1, bestScore = 0;
+    for (int k = 0; k < names.size(); k++)
+    {
+        QString n = names.at(k).toLower();
+        int score = 0;
+        for (const QString &w : words)
+            if (w.size() > 1 && n.contains(w))
+                score += 2;
+        if (n.startsWith(a.section('(', 0, 0).trimmed()))
+            score += 3;
+        if (score > bestScore) { bestScore = score; best = k; }
+    }
+    return best;
+}
+ 
+// Which log value goes on each axis. xLabel / yLabel empty = the table has no such axis.
+static bool r36sCsvTableAxes(QWidget *parent, const QString &title, const QString &xLabel, const QString &yLabel,
+                             const QStringList &names, R36SCsvPair &pair)
+{
+    if (names.isEmpty())
+    {
+        QMessageBox::information(parent, "Table view", "Open a log first: its values are what goes on the axes.");
+        return false;
+    }
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Table view: axes");
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QLabel *about = new QLabel("Which log value goes on each axis of\n" + title + " ?");
+    about->setWordWrap(true);
+    lay->addWidget(about);
+    QFormLayout *form = new QFormLayout;
+    QComboBox *xBox = nullptr, *yBox = nullptr;
+    auto makeBox = [&](const QString &label, const QString &now) {
+        QComboBox *b = new QComboBox;
+        b->addItems(names);
+        int k = -1;
+        for (int i = 0; i < names.size() && k < 0; i++)
+            if (names.at(i).compare(now, Qt::CaseInsensitive) == 0) k = i;
+        if (k < 0) k = r36sCsvGuessColumn(label, names);
+        b->setCurrentIndex(qMax(0, k));
+        form->addRow((label.isEmpty() ? QString("Axis") : label) + "  =", b);
+        return b;
+    };
+    if (!xLabel.isEmpty()) xBox = makeBox(xLabel, pair.x);
+    if (!yLabel.isEmpty()) yBox = makeBox(yLabel, pair.y);
+    lay->addLayout(form);
+    QLabel *keys = new QLabel("Up / down = pick   L1 / R1 = next / previous   Y (Enter) = OK   B (Esc) = Cancel");
+    keys->setWordWrap(true);
+    lay->addWidget(keys);
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    lay->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (xBox) xBox->setFocus(); else if (yBox) yBox->setFocus();
+    if (dlg.exec() != QDialog::Accepted)
+        return false;
+    pair.x = xBox ? xBox->currentText() : QString();
+    pair.y = yBox ? yBox->currentText() : QString();
+    return true;
+}
+ 
+// Edit > Table views...: every saved pairing, Edit / Delete. Returns true when something changed.
+static bool r36sCsvTableViews(QWidget *parent, const QStringList &names)
+{
+    QMap<QString, R36SCsvPair> pairs = r36sCsvTablePairs();
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Table views");
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QListWidget *list = new QListWidget;
+    lay->addWidget(list, 1);
+    QHBoxLayout *row = new QHBoxLayout;
+    QPushButton *bEdit = new QPushButton("Edit");
+    QPushButton *bDelete = new QPushButton("Delete");
+    for (QPushButton *b : { bEdit, bDelete }) { b->setAutoDefault(false); row->addWidget(b); }
+    lay->addLayout(row);
+    QLabel *keys = new QLabel("On the list: Y (Enter) = Edit, X (right-click / Delete) = Delete.  B (Esc) = Cancel.  "
+                              "A table sent again keeps its axes; Delete = it asks again next time.");
+    keys->setWordWrap(true);
+    lay->addWidget(keys);
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    lay->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    bool changed = false;
+    auto fill = [&](int sel) {
+        list->clear();
+        for (auto it = pairs.constBegin(); it != pairs.constEnd(); ++it)
+        {
+            QString t = it.key() + "\n      X = " + (it.value().x.isEmpty() ? QString("-") : it.value().x) +
+                        "     Y = " + (it.value().y.isEmpty() ? QString("-") : it.value().y);
+            new QListWidgetItem(t, list);
+        }
+        if (pairs.isEmpty())
+            new QListWidgetItem("(none yet: send a table with FN + D-pad right on a map)", list);
+        list->setCurrentRow(qBound(0, sel, qMax(0, list->count() - 1)));
+        bEdit->setEnabled(!pairs.isEmpty());
+        bDelete->setEnabled(!pairs.isEmpty());
+    };
+    auto editAt = [&](int i) {
+        if (i < 0 || i >= pairs.size()) return;
+        QString key = pairs.keys().at(i);
+        R36SCsvPair p = pairs.value(key);
+        if (r36sCsvTableAxes(&dlg, key, p.x.isEmpty() ? QString() : QString("X axis"),
+                             p.y.isEmpty() ? QString() : QString("Y axis"), names, p))
+        {
+            pairs.insert(key, p);
+            changed = true;
+            fill(i);
+        }
+    };
+    auto deleteAt = [&](int i) {
+        if (i < 0 || i >= pairs.size()) return;
+        QString key = pairs.keys().at(i);
+        QMessageBox q(QMessageBox::Question, "Table views", "Delete the axes of " + key + "?\n\nY (Enter) = Yes    B (Esc) = No",
+                      QMessageBox::Yes | QMessageBox::No, &dlg);
+        q.setDefaultButton(QMessageBox::Yes);
+        if (q.exec() != QMessageBox::Yes) return;
+        pairs.remove(key);
+        changed = true;
+        fill(i);
+    };
+    QObject::connect(bEdit, &QPushButton::clicked, &dlg, [&]() { editAt(list->currentRow()); });
+    QObject::connect(bDelete, &QPushButton::clicked, &dlg, [&]() { deleteAt(list->currentRow()); });
+    for (int k : { int(Qt::Key_Return), int(Qt::Key_Enter) })
+    {
+        QShortcut *s = new QShortcut(QKeySequence(k), list, nullptr, nullptr, Qt::WidgetShortcut);
+        QObject::connect(s, &QShortcut::activated, &dlg, [&]() { editAt(list->currentRow()); });
+    }
+    QObject::connect(list, &QListWidget::itemDoubleClicked, &dlg, [&]() { editAt(list->currentRow()); });
+    list->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(list, &QListWidget::customContextMenuRequested, &dlg, [&]() { deleteAt(list->currentRow()); });
+    QShortcut *del = new QShortcut(QKeySequence::Delete, list, nullptr, nullptr, Qt::WidgetShortcut);
+    QObject::connect(del, &QShortcut::activated, &dlg, [&]() { deleteAt(list->currentRow()); });
+    fill(0);
+    list->setFocus();
+    if (dlg.exec() != QDialog::Accepted || !changed)
+        return false;
+    r36sCsvTablePairsSave(pairs);
+    return true;
+}
+ 
+// Where a value sits on an axis, as a cell number with a fraction (0 .. n-1); rising or falling axis
+static double r36sAxisPos(const QVector<double> &ax, double v)
+{
+    int n = ax.size();
+    if (n < 2)
+        return 0;
+    bool up = ax.last() >= ax.first();
+    if (up ? v <= ax.first() : v >= ax.first()) return 0;
+    if (up ? v >= ax.last() : v <= ax.last()) return n - 1;
+    for (int i = 0; i < n - 1; i++)
+    {
+        double a = ax.at(i), b = ax.at(i + 1);
+        if (up ? v <= b : v >= b)
+            return b == a ? i : i + (v - a) / (b - a);
+    }
+    return n - 1;
+}
+ 
+// Cell colour: low = red, then amber, green, high = blue (light, so black numbers stay readable)
+static QColor r36sTableColor(double v, double lo, double hi)
+{
+    static const int c[4][3] = { { 240, 149, 149 }, { 250, 199, 117 }, { 192, 221, 151 }, { 133, 183, 235 } };
+    double t = hi > lo ? (v - lo) / (hi - lo) : 0.5;
+    double s = qBound(0.0, t, 0.999) * 3;
+    int i = int(s);
+    double f = s - i;
+    return QColor(int(c[i][0] + (c[i + 1][0] - c[i][0]) * f), int(c[i][1] + (c[i + 1][1] - c[i][1]) * f),
+                  int(c[i][2] + (c[i + 1][2] - c[i][2]) * f));
+}
+// ===== end R36S table view helpers =====
+
 class R36SCsvViewer : public QWidget
 {
 public:
@@ -5292,6 +5544,10 @@ public:
     // Edit > View values / Edit > Math channels
     void showViewValues() { openViewValues(); }
     void showMath() { openMath(); }
+        // Edit > Table view / Table views..., and a table sent from a map
+    void showTableCycle() { cycleTable(); }
+    void showTableViews() { openTableViews(); }
+    void tableSent() { tableArrived(); }
 
     // A live row arrived (called from r36sCsvLiveRow)
     void liveRowAdded(int dropped)
@@ -5410,6 +5666,8 @@ protected:
         else if (enter)                           openPicker();
         else if (key == Qt::Key_Space)            openLogList();
         else if (key == Qt::Key_S || key == Qt::Key_M) openMath();   // R36S: FN+A = S
+        else if (key == Qt::Key_T || (key == Qt::Key_I && (e->modifiers() & Qt::ControlModifier)))
+            cycleTable();          
         else if (key == Qt::Key_V || (key == Qt::Key_H && (e->modifiers() & Qt::ControlModifier)))
             openViewValues();                                         // R36S: FN+X = Ctrl+H    
         else if (key == Qt::Key_Plus || key == Qt::Key_Equal || key == Qt::Key_PageUp)
@@ -5430,6 +5688,10 @@ private:
     QString lastNewest;
     int sel = 0, pos = 0, win = 600, listTop = 0;
     QVector<int> shown;          // columns in the list, in order (hidden ones left out: Edit > View values)
+    int tableMode = 0;           // table view: 0 off, 1 table + graph 1, 2 whole table (FN+B)
+    int tCol0 = 0, tRow0 = 0;    // table view: first column / row in the window
+    QRect tableRect;             // table view: where it was drawn last
+    R36SCsvPair tPair;           // table view: the log values on the table's axes    
     int viewStart = 0;           // saved log: first row at the left edge (the dotted line is pos, anywhere in the window)
     int plotLeft = 0, plotWidth = 0;   // where the graphs were drawn last (for clicks)
     QVector<int> graph;          // per column: 0 = not shown, 1-4 = graph
@@ -5671,9 +5933,7 @@ private:
 
     void openPicker()
     {
-        if (data().names.isEmpty())
-            return;
-        pickGraph = graph.value(sel) ? graph.value(sel) : 1;
+        if (data().names.isEmpty() || !shown.contains(sel))
         pickSide = side.value(sel, 'A');
         pickColor = color.value(sel, 0);
         pickRow = 0;
@@ -5791,8 +6051,304 @@ private:
         }
     }
 
-    void paintGraphs(QPainter &p, const QRect &r)
+    // ---- R36S: table view (Send To CSV Viewer) ----
+    // FN+B (Ctrl+I / T): graphs only <-> table + graph 1. The value list always stays on the left.
+    void cycleTable()
     {
+        if (!r36sCsvTable.valid())
+        {
+            QMessageBox::information(this, "Table view", "Send a table here first: on a map press FN + D-pad right "
+                                                         "(F8), or use its menu: Send To CSV Viewer.");
+            return;
+        }
+        tableMode = tableMode ? 0 : 1;
+        if (tableMode == 1)
+            ensurePair(true);
+        updateAll();
+    }
+ 
+    // A table was sent (r36sCsvTableShow)
+    void tableArrived()
+    {
+        pickMode = 0;
+        tCol0 = tRow0 = 0;
+        if (tableMode == 0)
+            tableMode = 1;
+        updateAll();
+        QTimer::singleShot(0, this, [this]() { ensurePair(true); updateAll(); });
+    }
+ 
+    // The saved axes for this table; ask = ask for them when there are none yet
+    void ensurePair(bool ask)
+    {
+        const R36SCsvTable &t = r36sCsvTable;
+        QMap<QString, R36SCsvPair> pairs = r36sCsvTablePairs();
+        tPair = pairs.value(t.title);
+        bool missing = (t.useX() && tPair.x.isEmpty()) || (t.useY() && tPair.y.isEmpty());
+        if (!missing || !ask || data().names.isEmpty())
+            return;
+        R36SCsvPair p = tPair;
+        if (r36sCsvTableAxes(this, t.title, t.useX() ? t.xName : QString(), t.useY() ? t.yName : QString(),
+                             data().names, p))
+        {
+            pairs.insert(t.title, p);
+            r36sCsvTablePairsSave(pairs);
+            tPair = p;
+        }
+    }
+ 
+    // Edit > Table views...
+    void openTableViews()
+    {
+        pickMode = 0;
+        if (r36sCsvTableViews(this, data().names))
+            tPair = r36sCsvTablePairs().value(r36sCsvTable.title);
+        updateAll();
+    }
+ 
+    // The table, the dot at the dotted line, the trail of the last 2 s and the value under the dot
+    void paintTable(QPainter &p, const QRect &area)
+    {
+        const R36SCsvTable &t = r36sCsvTable;
+        const R36SCsvData &d = data();
+        QFontMetrics fm(p.font());
+        const int fh = fm.height();
+        p.setPen(palette().mid().color());
+        p.drawLine(area.left(), area.bottom(), area.right(), area.bottom());
+        QRect head(area.x() + 4, area.y() + 1, area.width() - 8, fh + 2);
+        QRect body = area.adjusted(2, fh + 5, -2, -3);
+ 
+        auto colOf = [&d](const QString &n) {
+            for (int k = 0; k < d.names.size(); k++)
+                if (!n.isEmpty() && d.names.at(k).compare(n, Qt::CaseInsensitive) == 0) return k;
+            return -1;
+        };
+        const bool useX = t.useX(), useY = t.useY();
+        const int kx = useX ? colOf(tPair.x) : -1, ky = useY ? colOf(tPair.y) : -1;
+        const int row = qBound(0, pos, qMax(0, d.rows() - 1));
+        QString note;
+        if ((useX && !t.xNum) || (useY && !t.yNum))
+            note = "This table's axis has no numbers in the ROM, so the log can't be placed on it.";
+        else if ((useX && tPair.x.isEmpty()) || (useY && tPair.y.isEmpty()))
+            note = "Pick the axis values: Edit > Table views..., or send the table again.";
+        else if ((useX && kx < 0) || (useY && ky < 0))
+            note = "Not in this log: " + QStringList({ useX && kx < 0 ? tPair.x : QString(),
+                                                       useY && ky < 0 ? tPair.y : QString() }).join(" ").trimmed();
+        const bool dot = note.isEmpty() && d.rows() > 0;
+        auto posX = [&](int r) { return useX && kx >= 0 ? r36sAxisPos(t.x, d.cols.at(kx).value(r)) : 0.0; };
+        auto posY = [&](int r) { return useY && ky >= 0 ? r36sAxisPos(t.y, d.cols.at(ky).value(r)) : 0.0; };
+        const int trail = 40;                      // rows in the trail (about 2 s at 20 rows a second)
+ 
+        double lo = DBL_MAX, hi = -DBL_MAX, widest = 0;
+        for (const QVector<double> &zr : t.z)
+            for (double v : zr) { lo = qMin(lo, v); hi = qMax(hi, v); widest = qMax(widest, qAbs(v)); }
+        const QString widestText = QString::number(-widest, 'f', t.dec);
+        QColor ink("#2C2C2A");
+ 
+        if (!t.oneRow())
+        {
+            // ---- 2-D table: grid with the Y labels on the left and the X labels on top ----
+            const int nx = t.x.size(), ny = t.y.size();
+            int labW = 0;
+            for (const QString &s : t.yText) labW = qMax(labW, fm.horizontalAdvance(s));
+            labW += 6;
+            QRect grid(body.x() + labW, body.y() + fh + 2, body.width() - labW, body.height() - fh - 2);
+            if (grid.width() < 20 || grid.height() < 10)
+                return;
+            const int minW = fm.horizontalAdvance(widestText) + 6, minH = fh + 2;
+            const int visX = tableMode == 2 ? nx : qBound(1, grid.width() / minW, nx);
+            const int visY = tableMode == 2 ? ny : qBound(1, grid.height() / minH, ny);
+            const double cw = double(grid.width()) / visX, ch = double(grid.height()) / visY;
+            const bool numbers = cw >= fm.horizontalAdvance(widestText) + 2 && ch >= fh - 1;
+            double fx = dot ? posX(row) : 0, fy = dot ? posY(row) : 0;
+            // the window only jumps when the dot gets to its edge
+            if (visX < nx)
+            {
+                int c = int(fx + 0.5);
+                if (c < tCol0 + 1 || c > tCol0 + visX - 2) tCol0 = c - visX / 2;
+                tCol0 = qBound(0, tCol0, nx - visX);
+            }
+            else tCol0 = 0;
+            if (visY < ny)
+            {
+                int r = int(fy + 0.5);
+                if (r < tRow0 + 1 || r > tRow0 + visY - 2) tRow0 = r - visY / 2;
+                tRow0 = qBound(0, tRow0, ny - visY);
+            }
+            else tRow0 = 0;
+            auto cellRect = [&](int i, int j) {
+                return QRectF(grid.x() + (i - tCol0) * cw, grid.y() + (j - tRow0) * ch, cw, ch);
+            };
+            for (int j = tRow0; j < tRow0 + visY; j++)
+                for (int i = tCol0; i < tCol0 + visX; i++)
+                {
+                    QRectF c = cellRect(i, j);
+                    double v = t.z.value(j).value(i);
+                    p.fillRect(c, r36sTableColor(v, lo, hi));
+                    p.setPen(palette().base().color());
+                    p.drawRect(c);
+                    if (numbers)
+                    {
+                        p.setPen(ink);
+                        p.drawText(c, Qt::AlignCenter, QString::number(v, 'f', t.dec));
+                    }
+                }
+            // axis labels (every one that fits)
+            p.setPen(palette().text().color());
+            int stepX = qMax(1, int(fm.horizontalAdvance(t.xText.value(0) + "00") / cw) + 1);
+            for (int i = tCol0; i < tCol0 + visX; i++)
+                if ((i - tCol0) % stepX == 0)
+                {
+                    QRectF c = cellRect(i, tRow0);
+                    p.drawText(QRectF(c.x(), body.y(), c.width() * stepX, fh), Qt::AlignLeft | Qt::AlignVCenter,
+                               t.xText.value(i));
+                }
+            int stepY = ch >= fh - 1 ? 1 : int((fh + 1) / ch) + 1;
+            for (int j = tRow0; j < tRow0 + visY; j++)
+                if ((j - tRow0) % stepY == 0)
+                {
+                    QRectF c = cellRect(tCol0, j);
+                    p.drawText(QRectF(body.x(), c.y(), labW - 4, ch), Qt::AlignRight | Qt::AlignVCenter, t.yText.value(j));
+                }
+            if (!dot)
+            {
+                p.drawText(head, Qt::AlignVCenter | Qt::AlignLeft, fm.elidedText(t.title + ":  " + note, Qt::ElideRight, head.width()));
+                return;
+            }
+            // the 4 cells the ECU blends, the trail and the dot (cell centres = the axis values)
+            p.save();
+            p.setClipRect(grid);
+            p.setRenderHint(QPainter::Antialiasing);
+            int c0 = qBound(0, int(fx), qMax(0, nx - 2)), r0 = qBound(0, int(fy), qMax(0, ny - 2));
+            QRectF box = cellRect(c0, r0).united(cellRect(qMin(nx - 1, c0 + 1), qMin(ny - 1, r0 + 1)));
+            p.setPen(QPen(ink, 2));
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(box);
+            auto at = [&](double ix, double iy) {
+                return QPointF(grid.x() + (ix - tCol0 + 0.5) * cw, grid.y() + (iy - tRow0 + 0.5) * ch);
+            };
+            p.setPen(Qt::NoPen);
+            for (int k = trail; k >= 2; k -= 2)
+            {
+                int rr = row - k;
+                if (rr < 0) continue;
+                QColor c("#26215C");
+                c.setAlphaF(0.75 * (1.0 - double(k) / (trail + 2)));
+                p.setBrush(c);
+                p.drawEllipse(at(posX(rr), posY(rr)), 2.5, 2.5);
+            }
+            p.setBrush(QColor("#26215C"));
+            p.setPen(QPen(Qt::white, 1.5));
+            p.drawEllipse(at(fx, fy), 5.5, 5.5);
+            p.restore();
+            // readout: the log values and the table value between the 4 cells
+            int c1 = qMin(nx - 1, c0 + 1), r1 = qMin(ny - 1, r0 + 1);
+            double ax = qBound(0.0, fx - c0, 1.0), ay = qBound(0.0, fy - r0, 1.0);
+            double z = (1 - ay) * ((1 - ax) * t.z[r0][c0] + ax * t.z[r0][c1]) + ay * ((1 - ax) * t.z[r1][c0] + ax * t.z[r1][c1]);
+            QString txt = QString("%1  %2 / %3  ->  %4 %5     between %6-%7, %8-%9")
+                              .arg(t.title)
+                              .arg(QString::number(d.cols.at(kx).value(row), 'f', qMin(2, d.dec.value(kx))))
+                              .arg(QString::number(d.cols.at(ky).value(row), 'f', qMin(2, d.dec.value(ky))))
+                              .arg(QString::number(z, 'f', t.dec + 1)).arg(t.zName)
+                              .arg(t.xText.value(c0)).arg(t.xText.value(c1)).arg(t.yText.value(r0)).arg(t.yText.value(r1));
+            p.setPen(palette().text().color());
+            p.drawText(head, Qt::AlignVCenter | Qt::AlignLeft, fm.elidedText(txt, Qt::ElideRight, head.width()));
+            return;
+        }
+ 
+        // ---- one-row table (MAF scaling ...): the cells wrap into rows, axis value small on top ----
+        const int n = t.n1();
+        const QVector<double> &ax = t.axis1();
+        const QStringList &axT = t.text1();
+        const int k1 = useX ? kx : ky;
+        int textW = fm.horizontalAdvance(widestText);
+        for (const QString &s : axT) textW = qMax(textW, fm.horizontalAdvance(s));
+        const int perRow = qBound(1, body.width() / (textW + 10), qMax(1, n));
+        const int rowsN = (n + perRow - 1) / perRow;
+        int cellH = 2 * fh + 4;
+        int visRows = qMax(1, body.height() / cellH);
+        if (tableMode == 2 || visRows >= rowsN)
+        {
+            visRows = rowsN;
+            cellH = qMin(2 * fh + 8, qMax(fh + 2, body.height() / qMax(1, rowsN)));
+        }
+        const double cw = double(body.width()) / perRow;
+        const double fi = dot ? r36sAxisPos(ax, d.cols.at(k1).value(row)) : 0;
+        if (visRows < rowsN)
+        {
+            int r = int(fi + 0.5) / perRow;
+            if (r < tRow0 || r > tRow0 + visRows - 1) tRow0 = r - visRows / 2;
+            tRow0 = qBound(0, tRow0, rowsN - visRows);
+        }
+        else tRow0 = 0;
+        auto cellRect = [&](int i) {
+            return QRectF(body.x() + (i % perRow) * cw, body.y() + (i / perRow - tRow0) * cellH, cw, cellH);
+        };
+        const int i0 = qBound(0, int(fi), qMax(0, n - 2));
+        for (int i = tRow0 * perRow; i < qMin(n, (tRow0 + visRows) * perRow); i++)
+        {
+            QRectF c = cellRect(i).adjusted(1, 1, -1, -1);
+            bool on = dot && (i == i0 || i == i0 + 1);
+            p.fillRect(c, on ? QColor("#B5D4F4") : palette().alternateBase().color());
+            p.setPen(on ? QPen(QColor("#185FA5"), 1.6) : QPen(palette().mid().color(), 0.5));
+            p.drawRect(c);
+            p.setPen(on ? QColor("#0C447C") : palette().text().color());
+            if (cellH >= 2 * fh)
+            {
+                p.drawText(c.adjusted(2, 0, -4, 0), Qt::AlignTop | Qt::AlignRight, axT.value(i));
+                p.setPen(on ? QColor("#042C53") : palette().text().color());
+                p.drawText(c.adjusted(2, 0, -4, -1), Qt::AlignBottom | Qt::AlignRight, QString::number(t.v1(i), 'f', t.dec));
+            }
+            else
+                p.drawText(c.adjusted(2, 0, -4, 0), Qt::AlignVCenter | Qt::AlignRight, QString::number(t.v1(i), 'f', t.dec));
+        }
+        if (!dot)
+        {
+            p.setPen(palette().text().color());
+            p.drawText(head, Qt::AlignVCenter | Qt::AlignLeft, fm.elidedText(t.title + ":  " + note, Qt::ElideRight, head.width()));
+            return;
+        }
+        // the dot between the two cells in use; across a row wrap it sits on the nearer side
+        auto at = [&](double f) {
+            int i = qBound(0, int(f), qMax(0, n - 2));
+            double fr = qBound(0.0, f - i, 1.0);
+            QRectF a = cellRect(i), b = cellRect(qMin(n - 1, i + 1));
+            if (qAbs(a.y() - b.y()) < 1)
+                return QPointF(a.center().x() + fr * cw, a.center().y());
+            return fr < 0.5 ? QPointF(a.center().x() + fr * cw, a.center().y())
+                            : QPointF(b.center().x() - (1 - fr) * cw, b.center().y());
+        };
+        p.save();
+        p.setClipRect(body);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        for (int k = trail; k >= 2; k -= 2)
+        {
+            int rr = row - k;
+            if (rr < 0) continue;
+            QColor c("#D85A30");
+            c.setAlphaF(0.75 * (1.0 - double(k) / (trail + 2)));
+            p.setBrush(c);
+            p.drawEllipse(at(r36sAxisPos(ax, d.cols.at(k1).value(rr))), 2.5, 2.5);
+        }
+        p.setBrush(QColor("#D85A30"));
+        p.setPen(QPen(Qt::white, 1.5));
+        p.drawEllipse(at(fi), 5.5, 5.5);
+        p.restore();
+        double fr = qBound(0.0, fi - i0, 1.0);
+        double z = t.v1(i0) + fr * (t.v1(qMin(n - 1, i0 + 1)) - t.v1(i0));
+        QString txt = QString("%1  %2  ->  %3 %4     cells %5 and %6")
+                          .arg(t.title)
+                          .arg(QString::number(d.cols.at(k1).value(row), 'f', qMin(3, qMax(2, d.dec.value(k1)))))
+                          .arg(QString::number(z, 'f', t.dec + 1)).arg(t.zName)
+                          .arg(i0 + 1).arg(qMin(n, i0 + 2));
+        p.setPen(palette().text().color());
+        p.drawText(head, Qt::AlignVCenter | Qt::AlignLeft, fm.elidedText(txt, Qt::ElideRight, head.width()));
+    }
+   
+    void paintGraphs(QPainter &p, const QRect &rAll)
+    {
+        QRect r = rAll;                  // R36S: the table view takes the top part
         const R36SCsvData &d = data();
         p.fillRect(r, palette().base());
         QFont small = font();
@@ -5805,11 +6361,27 @@ private:
             p.drawText(r, Qt::AlignCenter, d.names.isEmpty() ? "No log loaded" : "Waiting for data");
             return;
         }
+
+        // R36S: table view: the table on top, graph 1 under it (whole table: the table only)
+        tableRect = QRect();
+        if (tableMode && r36sCsvTable.valid())
+        {
+            int th = tableMode == 2 ? r.height() : r.height() * 62 / 100;
+            tableRect = QRect(r.x(), r.y(), r.width(), th);
+            paintTable(p, tableRect);
+            p.setFont(small);
+            r.setTop(tableRect.bottom() + 1);
+            if (r.height() < 40)
+                return;
+        }
+
          // R36S: only the graphs that have a value on them share the height (an empty Graph 2 takes no room)
         QList<int> used;
         for (int g = 1; g <= 4; g++)
             if (graph.contains(g))
                 used << g;
+        if (!tableRect.isNull() && used.size() > 1)
+            used = used.mid(0, 1);       // R36S: with the table: the first graph only
         const int L = sfm.horizontalAdvance("-00000") + 6, R = L, hh = sfm.height() + 4;
         plotLeft = r.x() + L;
         plotWidth = r.width() - L - R;
@@ -6084,6 +6656,8 @@ private:
     // A / click on the graphs: move the dotted line to that row (saved logs only)
     void clickGraphs(const QPoint &at)
     {
+                if (tableRect.contains(at))
+            return;                      // R36S: a click on the table view does not move the dotted line
         if (pickMode || usingLive || data().rows() == 0 || plotWidth <= 10)
             return;
         const double xs = double(plotWidth - 1) / win;
@@ -7037,6 +7611,17 @@ static QWidget *r36sDesktopOverlay()
                 if (r36sCsvViewer)
                     r36sCsvViewer->showMath();
             });
+                        edit->addSeparator();
+            QAction *tableView = edit->addAction("Table view on / off   (FN+B)");
+            QAction *tableViews = edit->addAction("Table views...");
+            QObject::connect(tableView, &QAction::triggered, tableView, []() {
+                if (r36sCsvViewer)
+                    r36sCsvViewer->showTableCycle();
+            });
+            QObject::connect(tableViews, &QAction::triggered, tableViews, []() {
+                if (r36sCsvViewer)
+                    r36sCsvViewer->showTableViews();
+            });
             QObject::connect(stack, &QStackedWidget::currentChanged, edit, [edit](int page) {
                 edit->menuAction()->setVisible(page == 0);   // page 0 = CSV viewer
             });
@@ -7160,6 +7745,34 @@ void r36sDesktopsInstall(QMainWindow *win)
 // R36S: called from a map window's "Send To ... Graph" menu (menu_actions.cpp).
 // mode 0 = 2D/3D, 1 = X axis, 2 = Y axis. z[row][col] uses row = Y step, col = X step.
 // Replaces whatever graph was there and switches to desktop 3 (2D / 3D).
+// R36S: a map sent to the CSV viewer's table view (Send To CSV Viewer, F8). Called from menu_actions.cpp.
+void r36sCsvTableShow(const QString &title, const QString &xName, const QString &yName, const QString &zName,
+                      const QVector<double> &x, const QVector<double> &y,
+                      const QStringList &xText, const QStringList &yText, bool xNum, bool yNum,
+                      const QVector<QVector<double> > &z, int dec)
+{
+    R36SCsvTable t;
+    t.title = title;
+    t.xName = xName;
+    t.yName = yName;
+    t.zName = zName;
+    t.x = x;
+    t.y = y;
+    t.xText = xText;
+    t.yText = yText;
+    t.xNum = xNum;
+    t.yNum = yNum;
+    t.z = z;
+    t.dec = qBound(0, dec, 4);
+    r36sCsvTable = t;
+    if (!r36sEcuBusy)                           // never switch desktops during a ROM read / write
+    {
+        int current = r36sDesktopIndexOf(QApplication::activeWindow());
+        r36sDesktopShow(current < 0 ? 0 : current, 1);
+    }
+    if (r36sCsvViewer)
+        r36sCsvViewer->tableSent();
+}
 void r36sGraphShow(int mode, const QString &title, const QString &file,
                    const QString &xName, const QString &yName, const QString &zName,
                    const QVector<double> &x, const QVector<double> &y,
@@ -7249,7 +7862,7 @@ static QString r36sControlsHtml()
             { "Ctrl+Z",         "FN + Select",         "Undo the last map edit, again for the one before (Edit > Undo map edit)" },            
             { "F6",             "FN + D-pad up",       "Send this map to the 2D / 3D graph" },
             { "F7",             "FN + D-pad left",     "Send its X axis to the 2D graph" },
-            { "F8",             "FN + D-pad right",    "Send its Y axis to the 2D graph" },
+{ "F8",             "FN + D-pad right",    "Send this map to the CSV viewer's table view (Y axis to 2D: the map's menu)" },            
             { "F9",             "FN + D-pad down",     "Copy Table (whole table with its headers)" },
             { "Click the map's top-left icon", "A on that icon", "Window menu: Copy / Paste Table, Send To graph" },
         } },
@@ -7264,7 +7877,7 @@ static QString r36sControlsHtml()
             { "Click in setup", "A in setup",          "Pick the graph / side / colour / Accept / Cancel under the pointer" },
             { "Space",          "Select",              "Log list (also File > Open log)" },
             { "S or M, or right-click", "FN + A, or X", "Math channels: add / edit / test (same list as Logger Setup > Math). Also Edit > Math channels" },
-            { "Ctrl+H or V",    "FN + X",              "View values: pick which values are in the list (hidden ones stay in the log). Also Edit > View values" },            
+            { "Ctrl+H or V",    "FN + X",              "View values: pick which values are in the list (hidden ones stay in the log). Also Edit > View values" },
             { "Esc",            "B",                   "Close the setup / log list" },
         } },
         { "Desktop 3: 2D / 3D graph", {

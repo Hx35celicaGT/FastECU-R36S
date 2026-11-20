@@ -1944,8 +1944,11 @@ void r36sGraphShow(int mode, const QString &title, const QString &file,
                    const QString &xName, const QString &yName, const QString &zName,
                    const QVector<double> &x, const QVector<double> &y,
                    const QStringList &xText, const QStringList &yText,
-                   const QVector<QVector<double> > &z);
-
+                                      const QVector<QVector<double> > &z);
+void r36sCsvTableShow(const QString &title, const QString &xName, const QString &yName, const QString &zName,
+                      const QVector<double> &x, const QVector<double> &y,
+                      const QStringList &xText, const QStringList &yText, bool xNum, bool yNum,
+                      const QVector<QVector<double> > &z, int dec);
 namespace {
 // Where the parts of a 2D / 3D map sit in its table widget (same rules as CalibrationMaps)
 struct MapTableLayout
@@ -2022,12 +2025,14 @@ void MainWindow::add_map_window_menu(QMdiSubWindow *subWindow)
     QAction *graphAct = new QAction("Send To 2D/3D Graph", menu);
     QAction *xAct = new QAction("Send X axis To 2D Graph", menu);
     QAction *yAct = new QAction("Send Y axis To 2D Graph", menu);
+QAction *csvAct = new QAction("Send To CSV Viewer", menu);   // R36S: table view with the log's dot (F8)    
     menu->insertAction(first, copyAct);
     menu->insertAction(first, pasteAct);
     menu->insertSeparator(first);
     menu->insertAction(first, graphAct);
     menu->insertAction(first, xAct);
     menu->insertAction(first, yAct);
+    menu->insertAction(first, csvAct);    
     menu->insertSeparator(first);
 
     MapTableLayout l = mapTableLayout(ecuCalDef[rom_number], map_number);
@@ -2042,7 +2047,7 @@ void MainWindow::add_map_window_menu(QMdiSubWindow *subWindow)
     connect(graphAct, &QAction::triggered, this, [this, subWindow]() { send_table_to_graph(subWindow, 0); });
     connect(xAct, &QAction::triggered, this, [this, subWindow]() { send_table_to_graph(subWindow, 1); });
     connect(yAct, &QAction::triggered, this, [this, subWindow]() { send_table_to_graph(subWindow, 2); });
-}
+    connect(csvAct, &QAction::triggered, this, [this, subWindow]() { send_table_to_graph(subWindow, 3); });}
 
 // Whole table, X header row and Y header column included, as tab separated text
 // (pastes straight into Excel / LibreOffice and back into another FastECU map of the same size)
@@ -2336,6 +2341,13 @@ void MainWindow::send_table_to_graph(QMdiSubWindow *subWindow, int mode)
         return;
     }
 
+        if (mode == 3)
+    {
+        // R36S: the CSV viewer's table view: the same copy, plus whether the axes hold numbers and the decimals shown
+        r36sCsvTableShow(def->NameList.at(map_number), xName, yName, zName, x, y, xText, yText, xNum, yNum, z,
+                         get_mapvalue_decimal_count(def->FormatList.value(map_number)));
+        return;
+    }
     r36sGraphShow(0, def->NameList.at(map_number), def->FileName, xName, yName, zName, x, y, xText, yText, z);
 }
 // ===== end map window title-bar menu =====
