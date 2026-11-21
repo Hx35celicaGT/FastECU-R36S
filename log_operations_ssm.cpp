@@ -6208,6 +6208,7 @@ private:
     int sel = 0, pos = 0, win = 600, listTop = 0;
     QVector<int> shown;          // columns in the list, in order (hidden ones left out: Edit > View values)
     int tableMode = 0;           // table view: 0 off, 1 table + graph 1, 2 whole table (FN+B)
+    QHash<QString, int> tableByView;   // R36S: table on / off per quick view this session ("" = DefaultView)
     int tCol0 = 0, tRow0 = 0;    // table view: first column / row in the window
     QRect tableRect;             // table view: where it was drawn last
     R36SCsvPair tPair;           // table view: the log values on the table's axes
@@ -6360,12 +6361,19 @@ private:
     // Put a quick view on screen ("" = back to the display values)
     void applyQuickView(const QString &name)
     {
+        tableByView.insert(viewName.toLower(), tableMode);   // the view being left keeps its table on / off
         pickMode = 0;
         viewName = name;
         r36sCsvPicks.clear();                    // the view decides the graphs; picks made after it still count
         R36SQuickView qv;
-        if (!name.isEmpty() && r36sQuickViewFind(name, qv))
-            tableMode = qv.table && r36sCsvTable.valid() ? 1 : 0;
+        if (tableByView.contains(name.toLower()))
+            tableMode = tableByView.value(name.toLower());   // as it was when you left this view
+        else if (!name.isEmpty() && r36sQuickViewFind(name, qv))
+            tableMode = qv.table ? 1 : 0;        // first visit: as the view was saved
+        else
+            tableMode = 0;                       // DefaultView: off until you turn it on there (FN+B)
+        if (!r36sCsvTable.valid())
+            tableMode = 0;
         if (tableMode)
             ensurePair(false);                   // the table's saved axes
         applyAssignments();
