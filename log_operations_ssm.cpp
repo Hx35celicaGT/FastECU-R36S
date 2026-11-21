@@ -751,6 +751,9 @@ static R36SJackMode r36sJackMode = R36S_JACK_OFF;
 static int r36sJackBaud = 19200;
 static QByteArray r36sJackBuffer;
 static QElapsedTimer r36sJackLastPacket;
+// R36S: Innovate ECF-1 (ecf1 = on, with lm2 = jack or lm2 = auto): 3 sensor words follow the lambda pair
+static bool r36sEcf1 = false;
+static double r36sEcf1PressMax = 140.0;          // ecf1_press_max = psi at 5 V (the pressure sensor's range)
 
 static int r36sJackIndex(FileActions::LogValuesStructure *lv, const QString &id)
 {
@@ -820,6 +823,15 @@ static void r36sLm2Packet(const QByteArray &p)
     r36sJackSet(lv, "LM2_STATUS", func, 0, true);
     r36sJackSet(lv, "LM2_LAMBDA", lambda, 3, func == 0);
     r36sJackSet(lv, "LM2_AFR", lambda * afrMult, 2, func == 0);
+    // R36S: ECF-1: after the lambda pair come 3 sensor words, 10 bits each (0-1023 = 0-5 V):
+    //   fuel temp (-40 to 257 F), fuel pressure (0 to ecf1_press_max psi), ethanol (0 to 100 %)
+    if (r36sEcf1 && p.length() >= 12)
+    {
+        auto aux = [&p](int at) { return (((uint8_t)p.at(at) & 0x07) << 7) | ((uint8_t)p.at(at + 1) & 0x7F); };
+        r36sJackSet(lv, "ECF_FUEL_TEMP", -40.0 + aux(6) * 297.0 / 1023.0, 1, true);
+        r36sJackSet(lv, "ECF_FUEL_PRESS", aux(8) * r36sEcf1PressMax / 1023.0, 1, true);
+        r36sJackSet(lv, "ECF_ETHANOL", aux(10) * 100.0 / 1023.0, 1, true);
+    }
 }
 
 // R36S: AEM UEGO serial (X-Series 30-0300/0310/0333/0334, legacy 30-4110): 9600 8N1, "14.7\r\n".
@@ -912,8 +924,37 @@ static void r36sMtsFeed(FileActions::LogValuesStructure *lv, QByteArray &buf, co
     }
     if (buf.size() > 4096) buf.clear();
     if (r36sJackLastPacket.isValid() && r36sJackLastPacket.elapsed() > 1500)
-        for (const char *id : { "LM2_LAMBDA", "LM2_AFR", "LM2_STATUS" })
-            r36sJackSet(lv, id, 0, 0, false);    // LM-2 stopped sending
+        for (const char *id : { "LM2_LAMBDA", "LM2_AFR", "LM2_STATUS", "ECF_ETHANOL", "ECF_FUEL_TEMP", "ECF_FUEL_PRESS" })
+            r36sJackSet(lv, id, 0, 0, false);    // LM-2 / ECF-1 stopped sending
+}
+
+// R36S: ecf1 = on and ecf1_press_max from log_setup.txt. Called where the LM-2 values are added
+// (Innovate on the Tactrix AUX or on USB). Adds the ECF-1 values when it is on. Returns a note.
+static QString r36sEcf1Setup(FileActions::LogValuesStructure *lv)
+{
+    r36sEcf1 = false;
+    r36sEcf1PressMax = 140.0;
+    QFile f(QDir(R36S_FILES_DIR).filePath("log_setup.txt"));
+    if (f.open(QFile::ReadOnly | QFile::Text))
+    {
+        QTextStream in(&f);
+        while (!in.atEnd())
+        {
+            QString t = in.readLine().trimmed();
+            if (t.startsWith('#')) continue;
+            int eq = t.indexOf('=');
+            if (eq < 0) continue;
+            QString kind = t.left(eq).trimmed().toLower(), val = t.mid(eq + 1).trimmed().toLower();
+            if (kind == "ecf1") r36sEcf1 = (val == "on" || val == "yes" || val == "1");
+            else if (kind == "ecf1_press_max" && val.toDouble() > 0) r36sEcf1PressMax = val.toDouble();
+        }
+    }
+    if (!r36sEcf1)
+        return QString();
+    r36sJackAddValue(lv, "ECF_ETHANOL", "Ethanol Content (ECF-1)", "%", "0.0");
+    r36sJackAddValue(lv, "ECF_FUEL_TEMP", "Fuel Temperature (ECF-1)", "F", "0.0");
+    r36sJackAddValue(lv, "ECF_FUEL_PRESS", "Fuel Pressure (ECF-1)", "psi", "0.0");
+    return "ECF-1: ethanol / fuel temp / fuel pressure (pressure sensor " + QString::number(r36sEcf1PressMax) + " psi at 5 V)";
 }
 
 static void r36sJackFeed(const QByteArray &data)
@@ -1270,6 +1311,8 @@ QStringList r36sArduinoUpdate(FileActions::LogValuesStructure *lv, const QString
         r36sJackAddValue(lv, "LM2_AFR", "Wideband AFR (LM-2)", "AFR", "0.00");
         r36sJackAddValue(lv, "LM2_STATUS", "Wideband Status (LM-2)", "code", "0");
         jackNotes << "LM-2: reading the Tactrix AUX at " + QString::number(r36sJackBaud) + " (status 0 = ok, 4 = warming up)";
+        QString ecfNote = r36sEcf1Setup(lv);     // R36S: ECF-1 values when ecf1 = on
+        if (!ecfNote.isEmpty()) jackNotes << ecfNote;
     }
     else if (aemSetting == "jack")
     {
@@ -1441,6 +1484,8 @@ static QString r36sWidebandUsbUpdate(FileActions::LogValuesStructure *lv, const 
         r36sJackAddValue(lv, "LM2_LAMBDA", "Wideband Lambda (LM-2)", "lambda", "0.000");
         r36sJackAddValue(lv, "LM2_AFR", "Wideband AFR (LM-2)", "AFR", "0.00");
         r36sJackAddValue(lv, "LM2_STATUS", "Wideband Status (LM-2)", "code", "0");
+        r36sEcf1Setup(lv);                       // R36S: ECF-1 values when ecf1 = on
+        if (r36sEcf1) name = "ECF-1";
     }
     QString port = r36sArduinoFindPort(setting);
     if (port.isEmpty())
@@ -2771,6 +2816,7 @@ static R36SExternal r36sReadExternal()
 {
     R36SExternal e;
     QString port, lm2, aem;
+    bool ecf1 = false;                           // R36S: ecf1 = on (the Innovate device is an ECF-1)
     QFile f(QDir(R36S_FILES_DIR).filePath("log_setup.txt"));
     if (f.open(QFile::ReadOnly | QFile::Text))
     {
@@ -2785,6 +2831,7 @@ static R36SExternal r36sReadExternal()
             if (kind == "arduino_port") port = val;
             else if (kind == "lm2") lm2 = val;
             else if (kind == "aem") aem = val;
+            else if (kind == "ecf1") ecf1 = (val.toLower() == "on" || val.toLower() == "yes" || val == "1");
         }
     }
     // Tactrix AUX: same order r36sArduinoUpdate() checks them in
@@ -2795,6 +2842,11 @@ static R36SExternal r36sReadExternal()
     if (!port.isEmpty() && port.toLower() != "jack") { e.usbDev = "arduino"; e.usbPort = port; }
     else if (!aem.isEmpty() && aem.toLower() != "jack") { e.usbDev = "aem"; e.usbPort = aem; }
     else if (!lm2.isEmpty() && lm2.toLower() != "jack") { e.usbDev = "lm2"; e.usbPort = lm2; }
+    if (ecf1)                                    // the Innovate device is an ECF-1
+    {
+        if (e.jack == "lm2") e.jack = "ecf1";
+        if (e.usbDev == "lm2") e.usbDev = "ecf1";
+    }
     return e;
 }
  
@@ -2814,7 +2866,7 @@ static void r36sSaveExternal(const R36SExternal &e)
             QString kind = eq > 0 ? t.left(eq).trimmed().toLower() : QString();
             if (t.startsWith("# External tab"))
                 continue;
-            if (!t.startsWith('#') && (kind == "arduino_port" || kind == "lm2" || kind == "aem" || kind == "jack_baud"))
+            if (!t.startsWith('#') && (kind == "arduino_port" || kind == "lm2" || kind == "aem" || kind == "jack_baud" || kind == "ecf1"))
                 continue;
             kept.append(line);
         }
@@ -2824,12 +2876,15 @@ static void r36sSaveExternal(const R36SExternal &e)
     if (e.jack == "arduino") dev << "arduino_port = jack" << "jack_baud = 115200";
     else if (e.jack == "lm2") dev << "lm2 = jack";
     else if (e.jack == "aem") dev << "aem = jack";
+    else if (e.jack == "ecf1") dev << "lm2 = jack" << "ecf1 = on";
     QString port = e.usbPort.isEmpty() ? QString("auto") : e.usbPort;
-    if (e.usbDev != e.jack)                      // the same device can't be on both
+    auto family = [](const QString &d) { return d == "ecf1" ? QString("lm2") : d; };   // ECF-1 is an Innovate (lm2) too
+    if (family(e.usbDev) != family(e.jack))      // the same device can't be on both
     {
         if (e.usbDev == "arduino") dev << "arduino_port = " + port;
         else if (e.usbDev == "aem") dev << "aem = " + port;
         else if (e.usbDev == "lm2") dev << "lm2 = " + port;
+        else if (e.usbDev == "ecf1") dev << "lm2 = " + port << "ecf1 = on";
     }
     // Device lines go above the value lines (display / log / ...), so the file stays easy to read
     int at = kept.length();
@@ -2886,7 +2941,8 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
                         // R36S: LM-2 / AEM values are only offered while that device is picked (Tactrix AUX or USB)
             const QString &vid = lv->log_value_id.at(j);
             if ((vid.startsWith("LM2_") && r36sJackMode != R36S_JACK_LM2 && r36sWbDevice != 2) ||
-                (vid.startsWith("AEM_") && r36sJackMode != R36S_JACK_AEM && r36sWbDevice != 1))
+                (vid.startsWith("AEM_") && r36sJackMode != R36S_JACK_AEM && r36sWbDevice != 1) ||
+                (vid.startsWith("ECF_") && (!r36sEcf1 || (r36sJackMode != R36S_JACK_LM2 && r36sWbDevice != 2))))
                 continue;
             if (lv->log_value_ecu_byte_index.at(j) == "ard")
                 ardNames.append(lv->log_value_name.at(j));
@@ -3112,6 +3168,7 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
     usbCombo->addItem("Arduino Nano (CSV, 115200)", "arduino");
     usbCombo->addItem("AEM UEGO (PC) (text, 9600)", "aem");
     usbCombo->addItem("Innovate LM-2 / MTX (PC) (MTS, 19200)", "lm2");
+    usbCombo->addItem("Innovate ECF-1 (PC) (MTS, 19200)", "ecf1");
     usbCombo->setCurrentIndex(qMax(0, usbCombo->findData(extStart.usbDev)));
     QComboBox *usbPortCombo = new QComboBox;     // which USB port
     usbPortCombo->addItem("Auto (first USB serial)", "auto");
@@ -3129,6 +3186,7 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
     jackCombo->addItem("Arduino Nano (CSV, 115200)", "arduino");
     jackCombo->addItem("AEM UEGO (text, 9600)", "aem");
     jackCombo->addItem("Innovate LM-2 / MTX (MTS, 19200)", "lm2");
+    jackCombo->addItem("Innovate ECF-1 (MTS, 19200)", "ecf1");
     jackCombo->setCurrentIndex(qMax(0, jackCombo->findData(extStart.jack)));
     extForm->addRow("USB:", usbCombo);
     extForm->addRow("USB port:", usbPortCombo);
@@ -3160,6 +3218,13 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
             return QString("Innovate MTS at 19200") + (aux ? " (Innovate serial cable to the Tactrix AUX). "
                                                            : " (Innovate serial cable through a serial-to-USB adapter). ") +
                    "Values: Wideband Lambda / AFR / Status (LM-2). Status 0 = ok, 4 = warming up.";
+        if (d == "ecf1")
+            return QString("Innovate MTS at 19200 from the ECF-1 OUT port") +
+                   (aux ? " (Innovate serial cable to the Tactrix AUX). "
+                        : " (Innovate serial cable through a serial-to-USB adapter). ") +
+                   "Values: Ethanol Content / Fuel Temperature / Fuel Pressure (ECF-1), and its O2 sensor as "
+                   "Wideband Lambda / AFR / Status (LM-2). Pressure scale: ecf1_press_max in log_setup.txt "
+                   "(default 140 = psi at 5 V).";
         return QString();
     };
     auto extUpdate = [jackCombo, usbCombo, usbPortCombo, extInfo, devText]() {
@@ -3171,13 +3236,18 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
         extInfo->setText(lines.isEmpty() ? QString("Nothing picked.") : lines.join("\n"));
     };
     // The same device can't be on USB and on the Tactrix AUX: picking it on one turns the other off
-    QObject::connect(usbCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [usbCombo, jackCombo, extUpdate](int) {
-        if (usbCombo->currentData() != "off" && usbCombo->currentData() == jackCombo->currentData())
+    // (ECF-1 and LM-2 / MTX are both the Innovate stream, one lm2 line, so they count as the same device)
+    auto sameDev = [](const QVariant &a, const QVariant &b) {
+        auto fam = [](const QString &d) { return d == "ecf1" ? QString("lm2") : d; };
+        return a.toString() != "off" && fam(a.toString()) == fam(b.toString());
+    };
+    QObject::connect(usbCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [usbCombo, jackCombo, extUpdate, sameDev](int) {
+        if (sameDev(usbCombo->currentData(), jackCombo->currentData()))
             jackCombo->setCurrentIndex(0);
         extUpdate();
     });
-    QObject::connect(jackCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [usbCombo, jackCombo, extUpdate](int) {
-        if (jackCombo->currentData() != "off" && jackCombo->currentData() == usbCombo->currentData())
+    QObject::connect(jackCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [usbCombo, jackCombo, extUpdate, sameDev](int) {
+        if (sameDev(jackCombo->currentData(), usbCombo->currentData()))
             usbCombo->setCurrentIndex(0);
         extUpdate();
     });
@@ -6208,7 +6278,7 @@ private:
     int sel = 0, pos = 0, win = 600, listTop = 0;
     QVector<int> shown;          // columns in the list, in order (hidden ones left out: Edit > View values)
     int tableMode = 0;           // table view: 0 off, 1 table + graph 1, 2 whole table (FN+B)
-    QHash<QString, int> tableByView;   // R36S: table on / off per quick view this session ("" = DefaultView)
+    QHash<QString, int> tableByView;   // R36S: table on / off per quick view this session ("" = DefaultView)    
     int tCol0 = 0, tRow0 = 0;    // table view: first column / row in the window
     QRect tableRect;             // table view: where it was drawn last
     R36SCsvPair tPair;           // table view: the log values on the table's axes
