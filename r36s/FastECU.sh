@@ -55,8 +55,14 @@ fi
 # Arch R draws its menu with sway. FastECU draws straight to the screen, so
 # sway has to stop first. The trap brings the menu back however FastECU ends.
 systemctl stop sway.service
-trap 'echo "Restoring menu $(date)"; sync; systemctl start essway.service' EXIT
+trap 'echo "Restoring menu $(date)"; stty -F "$CON" sane 2>/dev/null; printf "\033c" > "$CON" 2>/dev/null; sync; systemctl start essway.service' EXIT
 sleep 1
+ 
+# R36S: keep button presses off the text screen underneath (no "gibberish" between screens)
+CON="/dev/$(cat /sys/class/tty/tty0/active 2>/dev/null)"
+[ -c "$CON" ] || CON=/dev/tty1
+printf '\033c\033[?25l' > "$CON" 2>/dev/null    # clear old text, hide the text cursor
+stty -F "$CON" -echo 2>/dev/null                 # don't print key presses
 
 # ---------- settings ----------
 # Settings, ECU definitions and datalogs stay on the card, next to the program,
