@@ -492,7 +492,10 @@ FileActions::ConfigValuesStructure *FileActions::read_config_file(ConfigValuesSt
                             emit LOG_D("Kernel files directory: " + configValues->kernel_files_directory;
                         }
 */
-                        else if (reader.name().toUtf8() == "setting" && reader.attributes().value("name").toUtf8() == "datalog_files_directory")
+                        // R36S: the save writes "logfiles_directory"; accept both names
+                        else if (reader.name().toUtf8() == "setting" &&
+                                 (reader.attributes().value("name").toUtf8() == "datalog_files_directory" ||
+                                  reader.attributes().value("name").toUtf8() == "logfiles_directory"))
                         {
                             while(reader.readNextStartElement())
                             {
