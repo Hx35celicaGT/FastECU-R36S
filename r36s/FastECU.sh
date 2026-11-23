@@ -54,8 +54,18 @@ fi
 # ---------- free the screen, and give it back when done ----------
 # Arch R draws its menu with sway. FastECU draws straight to the screen, so
 # sway has to stop first. The trap brings the menu back however FastECU ends.
+show_screen() {   # $1 = working | tm-loading | fastecu-starting: FastECU-R36S/wait/$1.fb straight onto the screen
+    local F="$PKG/wait/$1.fb"
+    [ -f "$F" ] && [ "$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)" = 32 ] || return 0
+    case "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" in
+        640,480|640,960) cat "$F" "$F" > /dev/fb0 2>/dev/null ;;   # both screen buffers
+    esac
+    return 0
+}
+# Closing: text screen cleared and kept quiet (no button-press text while the menu starts or the
+# unit powers off), "Working..." stays up until the menu draws.
+trap 'echo "Restoring menu $(date)"; printf "\033c\033[?25l" > "$CON" 2>/dev/null; stty -F "$CON" -echo 2>/dev/null; show_screen working; sync; systemctl start essway.service' EXIT
 systemctl stop sway.service
-trap 'echo "Restoring menu $(date)"; stty -F "$CON" sane 2>/dev/null; printf "\033c" > "$CON" 2>/dev/null; sync; systemctl start essway.service' EXIT
 sleep 1
  
 # R36S: keep button presses off the text screen underneath (no "gibberish" between screens)
@@ -63,6 +73,8 @@ CON="/dev/$(cat /sys/class/tty/tty0/active 2>/dev/null)"
 [ -c "$CON" ] || CON=/dev/tty1
 printf '\033c\033[?25l' > "$CON" 2>/dev/null    # clear old text, hide the text cursor
 stty -F "$CON" -echo 2>/dev/null                 # don't print key presses
+# Something on the screen while FastECU loads (instead of black)
+if [ -n "$1" ]; then show_screen fastecu-starting; else show_screen working; fi
 
 # ---------- settings ----------
 # Settings, ECU definitions and datalogs stay on the card, next to the program,

@@ -9,7 +9,8 @@
 #   - the menu entry is renamed "Tune Manager - <car>"
 #   - "Open in FastECU": FastECU starts with that tune instead of the menu
 # The last Tune Manager screen ("Loading Tune Files") stays up while the menu starts.
-# v1 2026-11-23
+# v2 2026-11-23: "Working..." / "Loading Tune Files" / "Starting FastECU" screens in the black gaps
+#                 (FastECU-R36S/wait/*.fb), no key echo text after closing, menu sort name kept
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG="$HERE/FastECU-R36S"
@@ -60,6 +61,15 @@ rm -f "$OPEN"
 BEFORE="$(run "$TM" --files "$FILES" --active 2>/dev/null)"
 echo "Active before: '${BEFORE}'"
 
+show_screen() {   # $1 = working | tm-loading | fastecu-starting: FastECU-R36S/wait/$1.fb straight onto the screen
+    local F="$PKG/wait/$1.fb"
+    [ -f "$F" ] && [ "$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)" = 32 ] || return 0
+    case "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" in
+        640,480|640,960) cat "$F" "$F" > /dev/fb0 2>/dev/null ;;   # both screen buffers
+    esac
+    return 0
+}
+
 # ---------- menu photo + menu name (only while the menu is stopped) ----------
 set_menu_picture() {   # $1 = active car ("" = None)
     BG="$FILES/menu-background.jpg"
@@ -86,8 +96,12 @@ set_menu_name() {      # $1 = active car ("" = None). Car names are letters, dig
             /<game[ >]/ { inblk = 1; buf = ""; }
             inblk { buf = buf $0 "\n";
                     if (/<\/game>/) {
-                        if (buf ~ /<path>\.\/TuneManager\.sh<\/path>/)
+                        if (buf ~ /<path>\.\/TuneManager\.sh<\/path>/) {
                             gsub(/<name>[^<]*<\/name>/, "<name>" name "</name>", buf);
+                            # the menu may have added the entry itself (no sort name): right after FastECU
+                            if (buf !~ /<sortname>/)
+                                sub(/<\/name>/, "</name>\n\t\t<sortname>1t Tune Manager</sortname>", buf);
+                        }
                         printf "%s", buf; inblk = 0; }
                     next }
             { print }' "$G" > "$G.tmp" && mv "$G.tmp" "$G"
@@ -105,8 +119,12 @@ CON="/dev/$(cat /sys/class/tty/tty0/active 2>/dev/null)"
 [ -c "$CON" ] || CON=/dev/tty1
 printf '\033c\033[?25l' > "$CON" 2>/dev/null     # clear old text, hide the text cursor
 stty -F "$CON" -echo 2>/dev/null                 # don't print key presses
+show_screen working
 RESTART_MENU=1
-trap 'stty -F "$CON" sane 2>/dev/null; sync; [ "$RESTART_MENU" = 1 ] && systemctl start essway.service' EXIT
+LAST_SCREEN=tm-loading
+# Closing: the text screen stays clear and quiet (no button-press text while the menu starts
+# or the unit powers off), the last picture stays up until the menu draws.
+trap 'printf "\033c\033[?25l" > "$CON" 2>/dev/null; stty -F "$CON" -echo 2>/dev/null; show_screen "$LAST_SCREEN"; sync; [ "$RESTART_MENU" = 1 ] && systemctl start essway.service' EXIT
 sleep 1
 
 export QT_PLUGIN_PATH="$APPDIR/plugins"
@@ -147,6 +165,7 @@ if [ -s "$OPEN" ]; then
     rm -f "$OPEN"
     echo "Open in FastECU: $ROM"
     RESTART_MENU=0                 # FastECU.sh brings the menu back when FastECU closes
+    LAST_SCREEN=fastecu-starting
     env -u FASTECU_DETACHED /bin/bash "$HERE/FastECU.sh" "$ROM"
 fi
 echo "Done $(date)"
