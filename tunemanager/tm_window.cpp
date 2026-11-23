@@ -1,0 +1,927 @@
+#include "tm_window.h"
+
+#include <QApplication>
+#include <QLabel>
+#include <QListWidget>
+#include <QPushButton>
+#include <QLineEdit>
+#include <QComboBox>
+#include <QRadioButton>
+#include <QCheckBox>
+#include <QButtonGroup>
+#include <QGroupBox>
+#include <QBoxLayout>
+#include <QFormLayout>
+#include <QDialogButtonBox>
+#include <QFileDialog>
+#include <QMessageBox>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QDateTime>
+#include <QImage>
+#include <QPixmap>
+#include <QScrollArea>
+#include <QTabWidget>
+#include <QTreeWidget>
+#include <QHeaderView>
+#include <QLocale>
+#include <QDirIterator>
+#include <algorithm>
+#include <QSlider>
+#include <QPainter>
+#include <QMouseEvent>
+#include <QWheelEvent>
+#include <QKeyEvent>
+
+static const char *NONE_TEXT = "None - use FastECU-Files";
+
+// Move a file into FastECU-Files/Recycle-Bin/<date>/<same path>, like the transfer scripts do
+static bool tmRecycle(const QString &root, const QString &file)
+{
+    QString rel = QDir(root).relativeFilePath(file);
+    QString dest = root + "/Recycle-Bin/" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HHmmss") + "/" + rel;
+    QDir().mkpath(QFileInfo(dest).absolutePath());
+    return QFile::rename(file, dest);
+}
+
+// Copy, adding _2, _3 ... if the name is taken. Returns the new path or "".
+static QString tmCopyIn(const QString &src, const QString &dir)
+{
+    QFileInfo fi(src);
+    QString dest = dir + "/" + fi.fileName();
+    for (int n = 2; QFileInfo::exists(dest); n++)
+        dest = dir + "/" + fi.completeBaseName() + "_" + QString::number(n) + (fi.suffix().isEmpty() ? "" : "." + fi.suffix());
+    return QFile::copy(src, dest) ? dest : QString();
+}
+
+// ================================================================= main window
+
+TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
+{
+    setWindowTitle("Tune Manager");
+    QVBoxLayout *lay = new QVBoxLayout(this);
+
+    activeLabel = new QLabel;
+    QFont f = activeLabel->font();
+    f.setBold(true);
+    f.setPointSize(f.pointSize() + 2);
+    activeLabel->setFont(f);
+    lay->addWidget(activeLabel);
+
+    QHBoxLayout *mid = new QHBoxLayout;
+    carList = new QListWidget;
+    carList->setMinimumWidth(220);
+    mid->addWidget(carList, 1);
+    details = new QLabel;
+    details->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    details->setWordWrap(true);
+    details->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    QScrollArea *sa = new QScrollArea;
+    sa->setWidget(details);
+    sa->setWidgetResizable(true);
+    tabs = new QTabWidget;
+    tabs->addTab(sa, "Car");
+    tabs->addTab(makeFileTab(tunesList, "roms", "*.bin *.BIN *.hex *.HEX"), "Tunes");
+    tabs->addTab(makeFileTab(logsList, "datalogs", "*.csv *.CSV"), "Logs");
+    mid->addWidget(tabs, 2);
+    lay->addLayout(mid, 1);
+
+    QHBoxLayout *btns = new QHBoxLayout;
+    QPushButton *newBtn = new QPushButton("New car...");
+    editBtn = new QPushButton("Edit car...");
+    useBtn = new QPushButton("Use this car");
+    folderBtn = new QPushButton("Open folder");
+    btns->addWidget(newBtn);
+    btns->addWidget(editBtn);
+    btns->addStretch();
+    btns->addWidget(folderBtn);
+    btns->addWidget(useBtn);
+    lay->addLayout(btns);
+
+    QLabel *hint = new QLabel("FastECU reads these settings when it starts: close FastECU before switching, start it after.");
+    hint->setWordWrap(true);
+    lay->addWidget(hint);
+
+    connect(carList, &QListWidget::currentRowChanged, this, [this]() { showDetails(); });
+    connect(carList, &QListWidget::itemDoubleClicked, this, [this]() { useCar(); });
+    connect(newBtn, &QPushButton::clicked, this, [this]() { newCar(); });
+    connect(editBtn, &QPushButton::clicked, this, [this]() { editCar(); });
+    connect(useBtn, &QPushButton::clicked, this, [this]() { useCar(); });
+    connect(folderBtn, &QPushButton::clicked, this, [this]() { openFolder(); });
+
+    resize(780, 480);
+    refresh(core->activeCar());
+}
+
+QString TmWindow::selectedCar() const
+{
+    QListWidgetItem *it = carList->currentItem();
+    return it ? it->data(Qt::UserRole).toString() : QString();
+}
+
+void TmWindow::refresh(const QString &select)
+{
+    const QString active = core->activeCar();
+    activeLabel->setText("Active: " + (active.isEmpty() ? QString(NONE_TEXT) : active));
+
+    carList->clear();
+    QStringList names;
+    names << QString() << core->cars();
+    for (const QString &n : names)
+    {
+        QString text = n.isEmpty() ? QString(NONE_TEXT) : n;
+        if (n == active)
+            text = "▶ " + text;    // marks the active one
+        QListWidgetItem *it = new QListWidgetItem(text, carList);
+        it->setData(Qt::UserRole, n);
+        if (n == select)
+            carList->setCurrentItem(it);
+    }
+    if (!carList->currentItem())
+        carList->setCurrentRow(0);
+    showDetails();
+}
+
+void TmWindow::showDetails()
+{
+    const QString car = selectedCar();
+    const bool isActive = (car == core->activeCar());
+    editBtn->setEnabled(!car.isEmpty());
+    useBtn->setText(car.isEmpty() ? "Use None" : "Use this car");
+    useBtn->setEnabled(!isActive);
+    tabs->setTabEnabled(1, !car.isEmpty());
+    tabs->setTabEnabled(2, !car.isEmpty());
+    if (car.isEmpty())
+        tabs->setCurrentIndex(0);
+    else
+    {
+        fillFiles(tunesList, "roms", "*.bin *.BIN *.hex *.HEX");
+        fillFiles(logsList, "datalogs", "*.csv *.CSV");
+        tabs->setTabText(1, QString("Tunes (%1)").arg(tunesList->topLevelItemCount()));
+        tabs->setTabText(2, QString("Logs (%1)").arg(logsList->topLevelItemCount()));
+    }
+
+    QString h;
+    if (car.isEmpty())
+    {
+        QMap<QString, QStringList> cfg;
+        QString err;
+        h = "<b>None</b>: FastECU's normal folders (FastECU-Files) and the settings you had before "
+            "switching to a car.<br><br>";
+        if (isActive && core->readCfg(cfg, &err))
+        {
+            h += "<b>FastECU is set to:</b><br>";
+            h += "ROMs: " + cfg.value("calibration_files_directory").value(0).toHtmlEscaped() + "<br>";
+            h += "Logs: " + cfg.value("datalog_dir").value(0).toHtmlEscaped() + "<br>";
+            h += "Definitions: " + cfg.value("primary_definition_base").value(0).toHtmlEscaped() + "<br>";
+            h += "Logger: " + cfg.value("logger_definition_file").value(0).toHtmlEscaped() + "<br>";
+        }
+        h += "<br><small>Settings file: " + core->cfgFile().toHtmlEscaped() + "</small>";
+        details->setText(h);
+        return;
+    }
+
+    TmCar c;
+    if (!core->loadCar(car, c))
+    {
+        details->setText("Could not read " + car + "/car.ini");
+        return;
+    }
+    const QString dir = core->carDir(car);
+    QString protoText = c.protocol.isEmpty() ? c.vehicleText : c.protocol;
+    for (const TmProtocol &p : core->protocols())
+        if (p.name == c.protocol)
+            protoText = p.name + " - " + p.description;
+    if (protoText.isEmpty()) protoText = "(not set)";
+    if (core->protocolId(c) < 0) protoText += "  <i>(not in this FastECU's list - left as it is)</i>";
+
+    const bool own = (c.defSource == "own");
+    QString defs;
+    if (c.defFormat == "romraider")
+    {
+        QStringList names;
+        for (const QString &f : core->romraiderPaths(c)) names << QFileInfo(f).fileName();
+        defs = "RomRaider, " + QString(own ? "this car's own copy" : "shared") + ": "
+             + (names.isEmpty() ? QString("<font color='red'>no file picked</font>") : names.join(", ").toHtmlEscaped());
+    }
+    else
+    {
+        // FastECU looks in subfolders too (rommetadata/subaru/...), so count those as well
+        int n = 0;
+        QDirIterator di(core->ecuflashDir(c), QStringList() << "*.xml" << "*.XML", QDir::Files, QDirIterator::Subdirectories);
+        while (di.hasNext()) { di.next(); n++; }
+        if (own)
+            defs = QString("EcuFlash, this car's own copy (%1 files)").arg(n) + (n ? QString() : QString(" <font color='red'>empty</font>"));
+        else
+            defs = "Using EcuFlash rommetadata: " + core->ecuflashDir(c).toHtmlEscaped()
+                 + (n ? QString() : QString(" <font color='red'>(no .xml files found there)</font>"));
+    }
+
+    int roms = QDir(dir + "/roms").entryList(QDir::Files).count();
+    int logs = QDir(dir + "/datalogs").entryList(QStringList() << "*.csv", QDir::Files).count();
+
+    h = "<b>" + car.toHtmlEscaped() + "</b>" + (isActive ? "  (active)" : "") + "<br><br>";
+    h += "Protocol: " + protoText.toHtmlEscaped().replace("&lt;i&gt;", "<i>").replace("&lt;/i&gt;", "</i>") + "<br>";
+    h += "Flash: " + c.flashTransport.toHtmlEscaped() + "&nbsp;&nbsp;&nbsp; Log: " + c.logTransport.toHtmlEscaped()
+         + " / " + c.logProtocol.toHtmlEscaped() + "<br><br>";
+    h += "Definitions: " + defs;
+    h += "<br>Logger: " + (c.loggerFile.isEmpty() ? QString("Default (same as None)")
+                                                   : core->loggerAbs(c.loggerFile).toHtmlEscaped()) + "<br><br>";
+    h += QString("ROMs: %1&nbsp;&nbsp;&nbsp; Logs: %2").arg(roms).arg(logs) + "<br>";
+    h += "<small>" + dir.toHtmlEscaped() + "</small>";
+    details->setText(h);
+}
+
+void TmWindow::newCar()
+{
+    TmCarDialog dlg(core, QString(), this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    refresh(dlg.carName());
+    if (QMessageBox::question(this, "Tune Manager", "Use \"" + dlg.carName() + "\" now?",
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes)
+        useCar();
+}
+
+void TmWindow::editCar()
+{
+    const QString car = selectedCar();
+    if (car.isEmpty())
+        return;
+    TmCarDialog dlg(core, car, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    refresh(car);
+    if (car == core->activeCar() &&
+        QMessageBox::question(this, "Tune Manager", "This car is active. Apply the changes to FastECU now?",
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes)
+    {
+        QString err;
+        if (!core->use(car, &err))
+            QMessageBox::warning(this, "Tune Manager", err);
+        else
+            QMessageBox::information(this, "Tune Manager", "Applied. Start FastECU to use it.");
+    }
+}
+
+void TmWindow::useCar()
+{
+    const QString car = selectedCar();
+    if (car == core->activeCar())
+        return;
+    if (!car.isEmpty())
+    {
+        TmCar c;
+        if (core->loadCar(car, c) && c.defFormat == "romraider" && core->romraiderPaths(c).isEmpty())
+            if (QMessageBox::question(this, "Tune Manager",
+                    "This car is set to RomRaider definitions but no RomRaider file is picked.\nUse it anyway?",
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+                return;
+    }
+    QString err;
+    if (!core->use(car, &err))
+    {
+        QMessageBox::warning(this, "Tune Manager", err);
+        return;
+    }
+    refresh(car);
+    QMessageBox::information(this, "Tune Manager",
+        "FastECU is now set to " + (car.isEmpty() ? QString(NONE_TEXT) : car) + ".\nStart FastECU to use it.");
+}
+
+void TmWindow::openFolder()
+{
+    const QString car = selectedCar();
+    QDesktopServices::openUrl(QUrl::fromLocalFile(car.isEmpty() ? core->filesRoot() : core->carDir(car)));
+}
+
+// ---------------------------------------------------------------- Tunes / Logs tabs
+
+QWidget *TmWindow::makeFileTab(QTreeWidget *&list, const QString &sub, const QString &filter)
+{
+    QWidget *w = new QWidget;
+    QVBoxLayout *l = new QVBoxLayout(w);
+    list = new QTreeWidget;
+    list->setColumnCount(3);
+    list->setHeaderLabels(QStringList() << "Name" << "Date" << "Size");
+    list->setRootIsDecorated(false);
+    list->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    list->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    list->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    list->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    list->header()->setStretchLastSection(false);
+    l->addWidget(list);
+    QHBoxLayout *b = new QHBoxLayout;
+    QPushButton *add = new QPushButton("Add...");
+    QPushButton *del = new QPushButton("Delete");
+    QPushButton *open = new QPushButton("Open folder");
+    b->addWidget(add);
+    b->addWidget(del);
+    b->addStretch();
+    b->addWidget(open);
+    l->addLayout(b);
+    QTreeWidget *lst = list;
+    connect(add, &QPushButton::clicked, this, [=]() { addFiles(lst, sub, filter); });
+    connect(del, &QPushButton::clicked, this, [=]() { deleteFiles(lst, sub, filter); });
+    connect(open, &QPushButton::clicked, this, [=]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(core->carDir(selectedCar()) + "/" + sub));
+    });
+    return w;
+}
+
+// Newest first
+void TmWindow::fillFiles(QTreeWidget *list, const QString &sub, const QString &filter)
+{
+    list->clear();
+    QDir d(core->carDir(selectedCar()) + "/" + sub);
+    const QFileInfoList files = d.entryInfoList(filter.split(' '), QDir::Files, QDir::Time);
+    for (const QFileInfo &fi : files)
+    {
+        QTreeWidgetItem *it = new QTreeWidgetItem(list);
+        it->setText(0, fi.fileName());
+        it->setText(1, fi.lastModified().toString("yyyy-MM-dd hh:mm"));
+        it->setText(2, QLocale().formattedDataSize(fi.size(), 0));
+        it->setData(0, Qt::UserRole, fi.absoluteFilePath());
+        it->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
+    }
+}
+
+void TmWindow::addFiles(QTreeWidget *list, const QString &sub, const QString &filter)
+{
+    const QString car = selectedCar();
+    if (car.isEmpty())
+        return;
+    const bool roms = (sub == "roms");
+    QStringList files = QFileDialog::getOpenFileNames(this, roms ? "Add tunes (ROMs)" : "Add logs",
+                                                      core->filesRoot() + (roms ? "/roms" : "/datalogs"),
+                                                      QString(roms ? "ROM" : "Logs") + " (" + filter + ");;All files (*)");
+    QStringList problems;
+    QDir().mkpath(core->carDir(car) + "/" + sub);
+    for (const QString &f : files)
+        if (tmCopyIn(f, core->carDir(car) + "/" + sub).isEmpty())
+            problems << "Could not copy " + f;
+    if (!problems.isEmpty())
+        QMessageBox::warning(this, "Tune Manager", problems.join("\n"));
+    showDetails();
+    Q_UNUSED(list);
+}
+
+void TmWindow::deleteFiles(QTreeWidget *list, const QString &sub, const QString &filter)
+{
+    const QList<QTreeWidgetItem *> sel = list->selectedItems();
+    if (sel.isEmpty())
+        return;
+    QStringList names;
+    for (QTreeWidgetItem *it : sel)
+        names << it->text(0);
+    QString msg = (sel.size() == 1 ? "Delete " + names.first() : QString("Delete these %1 files").arg(sel.size()))
+                + "?\n\nThey go to FastECU-Files/Recycle-Bin (emptied after 30 days on the R36S).";
+    if (sel.size() > 1 && sel.size() <= 10)
+        msg += "\n\n" + names.join("\n");
+    if (QMessageBox::question(this, "Tune Manager", msg, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+    QStringList problems;
+    for (QTreeWidgetItem *it : sel)
+        if (!tmRecycle(core->filesRoot(), it->data(0, Qt::UserRole).toString()))
+            problems << "Could not delete " + it->text(0);
+    if (!problems.isEmpty())
+        QMessageBox::warning(this, "Tune Manager", problems.join("\n"));
+    showDetails();
+    Q_UNUSED(sub); Q_UNUSED(filter);
+}
+
+// ================================================================= picture crop
+
+static const int OUT_W = 640, OUT_H = 480;
+
+class TmCropView : public QWidget
+{
+public:
+    QImage img;
+    double minScale = 1.0;   // smallest zoom that still fills the frame
+    double scale = 1.0;      // picture pixels -> output pixels
+    QPointF centre;          // picture point shown in the middle of the frame
+    QSlider *slider = nullptr;
+    double viewScale = 0.75; // output pixels -> screen pixels (frame shown at 480 x 360)
+    QPoint lastMouse;
+
+    explicit TmCropView(const QImage &i, QWidget *parent = nullptr) : QWidget(parent), img(i)
+    {
+        minScale = qMax(double(OUT_W) / img.width(), double(OUT_H) / img.height());
+        scale = minScale;
+        centre = QPointF(img.width() / 2.0, img.height() / 2.0);
+        setFixedSize(int(OUT_W * viewScale), int(OUT_H * viewScale));
+        setFocusPolicy(Qt::StrongFocus);
+        setCursor(Qt::OpenHandCursor);
+    }
+    void clamp()
+    {
+        scale = qBound(minScale, scale, minScale * 4.0);
+        double hw = OUT_W / scale / 2.0, hh = OUT_H / scale / 2.0;   // half the frame, in picture pixels
+        centre.setX(qBound(hw, centre.x(), img.width() - hw));
+        centre.setY(qBound(hh, centre.y(), img.height() - hh));
+        if (slider)
+        {
+            QSignalBlocker b(slider);
+            slider->setValue(int(qRound(scale / minScale * 100.0)));
+        }
+        update();
+    }
+    void zoomBy(double f) { scale *= f; clamp(); }
+    void moveBy(double dx, double dy) { centre += QPointF(dx, dy) / scale; clamp(); }   // dx, dy in output pixels
+    QImage render(int w, int h) const
+    {
+        QImage out(w, h, QImage::Format_RGB32);
+        out.fill(Qt::black);
+        QPainter p(&out);
+        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        double s = scale * w / OUT_W;
+        p.translate(w / 2.0, h / 2.0);
+        p.scale(s, s);
+        p.translate(-centre);
+        p.drawImage(0, 0, img);
+        return out;
+    }
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.drawImage(0, 0, render(width(), height()));
+        p.setPen(QPen(Qt::white, 1, Qt::DashLine));
+        p.drawRect(rect().adjusted(0, 0, -1, -1));
+    }
+    void mousePressEvent(QMouseEvent *e) override { lastMouse = e->pos(); setCursor(Qt::ClosedHandCursor); }
+    void mouseReleaseEvent(QMouseEvent *) override { setCursor(Qt::OpenHandCursor); }
+    void mouseMoveEvent(QMouseEvent *e) override
+    {
+        QPoint d = e->pos() - lastMouse;
+        lastMouse = e->pos();
+        moveBy(-d.x() / viewScale, -d.y() / viewScale);   // drag = the picture follows the mouse
+    }
+    void wheelEvent(QWheelEvent *e) override { zoomBy(e->angleDelta().y() > 0 ? 1.1 : 1 / 1.1); }
+    void keyPressEvent(QKeyEvent *e) override
+    {
+        const double step = 20;
+        switch (e->key())
+        {
+        case Qt::Key_Left:  moveBy(-step, 0); break;
+        case Qt::Key_Right: moveBy(step, 0); break;
+        case Qt::Key_Up:    moveBy(0, -step); break;
+        case Qt::Key_Down:  moveBy(0, step); break;
+        case Qt::Key_Plus: case Qt::Key_Equal: case Qt::Key_PageUp:   zoomBy(1.1); break;
+        case Qt::Key_Minus: case Qt::Key_PageDown:                    zoomBy(1 / 1.1); break;
+        default: QWidget::keyPressEvent(e);
+        }
+    }
+};
+
+TmCropDialog::TmCropDialog(const QImage &img, QWidget *parent) : QDialog(parent)
+{
+    setWindowTitle("Menu picture - zoom and move");
+    QVBoxLayout *lay = new QVBoxLayout(this);
+    QLabel *hint = new QLabel("This frame is exactly what is saved (640 x 480, the R36S screen).\n"
+                              "Drag or arrow keys = move.   Wheel, + / - or the slider = zoom.");
+    lay->addWidget(hint);
+    view = new TmCropView(img);
+    lay->addWidget(view, 0, Qt::AlignHCenter);
+    QHBoxLayout *zl = new QHBoxLayout;
+    zl->addWidget(new QLabel("Zoom:"));
+    QSlider *slider = new QSlider(Qt::Horizontal);
+    slider->setRange(100, 400);
+    zl->addWidget(slider, 1);
+    QPushButton *fit = new QPushButton("Reset");
+    zl->addWidget(fit);
+    lay->addLayout(zl);
+    view->slider = slider;
+    view->clamp();
+    connect(slider, &QSlider::valueChanged, this, [this](int v) { view->scale = view->minScale * v / 100.0; view->clamp(); });
+    connect(fit, &QPushButton::clicked, this, [this]() {
+        view->scale = view->minScale;
+        view->centre = QPointF(view->img.width() / 2.0, view->img.height() / 2.0);
+        view->clamp();
+    });
+    QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    lay->addWidget(bb);
+    connect(bb, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    view->setFocus();
+}
+
+QImage TmCropDialog::result() const
+{
+    return view->render(OUT_W, OUT_H);
+}
+
+// ================================================================= car dialog
+
+TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
+    : QDialog(parent), core(c), name(carName), isNew(carName.isEmpty())
+{
+    setWindowTitle(isNew ? "New car" : "Edit car - " + carName);
+    for (const TmProtocol &p : core->protocols())
+        if (p.id >= 0)               // same ones FastECU's Select protocol can set
+            protocols << p;
+
+    TmCar car;
+    if (isNew)
+    {
+        // Start from what FastECU is set to now
+        QMap<QString, QStringList> cfg;
+        QString err;
+        core->readCfg(cfg, &err);
+        car.protocol = core->protocolOfId(cfg.value("protocol_id").value(0, "-1").toInt());
+        car.flashTransport = cfg.value("flash_transport").value(0);
+        car.logTransport = cfg.value("log_transport").value(0);
+        car.logProtocol = cfg.value("log_protocol").value(0);
+        car.defFormat = cfg.value("primary_definition_base").value(0) == "romraider" ? "romraider" : "ecuflash";
+    }
+    else
+    {
+        core->loadCar(carName, car);
+        if (car.protocol.isEmpty())      // older car.ini
+            car.protocol = core->protocolOfId(core->protocolId(car));
+    }
+    rrChecked = car.romraiderFiles;
+
+    QVBoxLayout *lay = new QVBoxLayout(this);
+    QFormLayout *form = new QFormLayout;
+    lay->addLayout(form);
+
+    nameEdit = new QLineEdit(carName);
+    nameEdit->setPlaceholderText("e.g. WRX MeRpMod");
+    nameEdit->setEnabled(isNew);
+    form->addRow("Car name:", nameEdit);
+
+    protocolBox = new QComboBox;
+    protocolBox->setMaxVisibleItems(25);
+    for (const TmProtocol &p : protocols)
+        protocolBox->addItem(p.name + "   -   " + p.description, p.name);
+    int pi = protocolBox->findData(car.protocol);
+    protocolBox->setCurrentIndex(pi < 0 ? 0 : pi);
+    form->addRow("Protocol:", protocolBox);
+
+    flashBox = new QComboBox;
+    logBox = new QComboBox;
+    logProtocolLabel = new QLabel;
+    QHBoxLayout *tr = new QHBoxLayout;
+    tr->addWidget(new QLabel("Flash:"));
+    tr->addWidget(flashBox);
+    tr->addSpacing(12);
+    tr->addWidget(new QLabel("Log:"));
+    tr->addWidget(logBox);
+    tr->addWidget(logProtocolLabel);
+    tr->addStretch();
+    form->addRow("Connection:", tr);
+    protocolChanged();
+    if (flashBox->findText(car.flashTransport) >= 0) flashBox->setCurrentText(car.flashTransport);
+    if (logBox->findText(car.logTransport) >= 0) logBox->setCurrentText(car.logTransport);
+    connect(protocolBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { protocolChanged(); });
+
+    // Definitions
+    QGroupBox *defGroup = new QGroupBox("Definitions");
+    QVBoxLayout *dl = new QVBoxLayout(defGroup);
+    QHBoxLayout *fr = new QHBoxLayout;
+    ecuflashRadio = new QRadioButton("EcuFlash");
+    romraiderRadio = new QRadioButton("RomRaider");
+    (car.defFormat == "romraider" ? romraiderRadio : ecuflashRadio)->setChecked(true);
+    ownCopyCheck = new QCheckBox("Use this car's own copy instead (advanced)");
+    ownCopyCheck->setChecked(car.defSource == "own");
+    fr->addWidget(new QLabel("FastECU uses:"));
+    fr->addWidget(ecuflashRadio);
+    fr->addWidget(romraiderRadio);
+    fr->addSpacing(20);
+    fr->addWidget(ownCopyCheck);
+    fr->addStretch();
+    dl->addLayout(fr);
+    defInfo = new QLabel;
+    defInfo->setWordWrap(true);
+    dl->addWidget(defInfo);
+    defList = new QListWidget;
+    defList->setMinimumHeight(90);
+    dl->addWidget(defList);
+    QHBoxLayout *db = new QHBoxLayout;
+    addDefBtn = new QPushButton("Add files...");
+    remDefBtn = new QPushButton("Remove");
+    db->addStretch();
+    db->addWidget(addDefBtn);
+    db->addWidget(remDefBtn);
+    dl->addLayout(db);
+    lay->addWidget(defGroup);
+    connect(ecuflashRadio, &QRadioButton::toggled, this, [this]() { rebuildDefList(); });
+    connect(ownCopyCheck, &QCheckBox::toggled, this, [this]() { rebuildDefList(); });
+    connect(addDefBtn, &QPushButton::clicked, this, [this]() { addDefinitions(); });
+    connect(remDefBtn, &QPushButton::clicked, this, [this]() { removeDefinition(); });
+    connect(defList, &QListWidget::itemChanged, this, [this](QListWidgetItem *it) {
+        if (!(it->flags() & Qt::ItemIsUserCheckable))
+            return;
+        QString n = it->data(Qt::UserRole + 3).toString();
+        rrChecked.removeAll(n);
+        if (it->checkState() == Qt::Checked)
+            rrChecked << n;
+    });
+    rebuildDefList();
+
+    // Logger
+    QGroupBox *logGroup = new QGroupBox("Logger definition (FastECU reads it where it is)");
+    QHBoxLayout *ll = new QHBoxLayout(logGroup);
+    loggerDefault = new QRadioButton("Default (same as None)");
+    loggerFile = new QRadioButton("This file:");
+    loggerEdit = new QLineEdit(core->loggerAbs(car.loggerFile));
+    QPushButton *logBrowse = new QPushButton("Browse...");
+    (car.loggerFile.isEmpty() ? loggerDefault : loggerFile)->setChecked(true);
+    ll->addWidget(loggerDefault);
+    ll->addWidget(loggerFile);
+    ll->addWidget(loggerEdit, 1);
+    ll->addWidget(logBrowse);
+    lay->addWidget(logGroup);
+    connect(logBrowse, &QPushButton::clicked, this, [this]() {
+        QString start = loggerEdit->text().isEmpty() ? core->filesRoot() + "/definitions" : QFileInfo(loggerEdit->text()).absolutePath();
+        QString f = QFileDialog::getOpenFileName(this, "Logger definition",
+            loggerEdit->text().isEmpty() && QDir(core->filesRoot() + "/definitions/Romraider/Logger").exists()
+                ? core->filesRoot() + "/definitions/Romraider/Logger" : start, "Logger definition (*.xml)");
+        if (!f.isEmpty()) { loggerEdit->setText(f); loggerFile->setChecked(true); }
+    });
+
+    // ROMs + picture
+    QHBoxLayout *bottom = new QHBoxLayout;
+    QGroupBox *romGroup = new QGroupBox("Starting ROM (copied into roms/)");
+    QVBoxLayout *rl = new QVBoxLayout(romGroup);
+    romList = new QListWidget;
+    romList->setMaximumHeight(70);
+    rl->addWidget(romList);
+    QPushButton *addRom = new QPushButton("Add ROM...");
+    rl->addWidget(addRom);
+    bottom->addWidget(romGroup, 2);
+    romGroup->setVisible(isNew);          // existing cars: Tunes tab in the main window
+    connect(addRom, &QPushButton::clicked, this, [this]() { addRoms(); });
+
+    QGroupBox *picGroup = new QGroupBox("Menu picture (saved as 640x480 background.jpg)");
+    QVBoxLayout *pl = new QVBoxLayout(picGroup);
+    picLabel = new QLabel;
+    picLabel->setFixedSize(128, 96);
+    picLabel->setAlignment(Qt::AlignCenter);
+    picLabel->setStyleSheet("border: 1px solid gray;");
+    QString bg = core->carDir(carName) + "/background.jpg";
+    if (!isNew && QFileInfo::exists(bg))
+        picLabel->setPixmap(QPixmap(bg).scaled(picLabel->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    else
+        picLabel->setText("(none)");
+    QPushButton *pickPic = new QPushButton("Pick picture...");
+    pl->addWidget(picLabel, 0, Qt::AlignHCenter);
+    pl->addWidget(pickPic);
+    bottom->addWidget(picGroup, 1);
+    lay->addLayout(bottom);
+    connect(pickPic, &QPushButton::clicked, this, [this]() { pickPicture(); });
+
+    QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    lay->addWidget(bb);
+    connect(bb, &QDialogButtonBox::accepted, this, &TmCarDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+    resize(760, 600);
+}
+
+void TmCarDialog::protocolChanged()
+{
+    int i = protocolBox->currentIndex();
+    flashBox->clear();
+    logBox->clear();
+    logProtocolLabel->clear();
+    if (i < 0 || i >= protocols.size())
+        return;
+    const TmProtocol &p = protocols.at(i);
+    flashBox->addItems(p.flashTransports);
+    logBox->addItems(p.logTransports);
+    logProtocolLabel->setText(p.logProtocol);
+}
+
+// The list shows what FastECU will use, for the format + shared/own picked
+void TmCarDialog::rebuildDefList()
+{
+    const bool rr = romraiderRadio->isChecked();
+    const bool own = ownCopyCheck->isChecked();
+    const QString sub = rr ? "Romraider" : "ECUFlash";
+    const QString dir = own ? core->carDir(name) + "/definitions/" + sub
+                            : (rr ? core->filesRoot() + "/definitions/Romraider" : core->sharedEcuflashDir());
+
+    addDefBtn->setEnabled(own);
+    remDefBtn->setEnabled(own);
+    if (!own && !rr)
+        defInfo->setText("<b>Using EcuFlash rommetadata:</b> " + dir.toHtmlEscaped() +
+                         "<br>(same folder as None; FastECU follows the includes, e.g. MeRpMod &gt; E2VG221D &gt; 32BITBASE)");
+    else if (!own && rr)
+        defInfo->setText("Tick the RomRaider file(s) for this car, from FastECU-Files/definitions/Romraider:");
+    else if (rr)
+        defInfo->setText("This car's own RomRaider files (in its definitions/Romraider). Add files copies them in; tick the one(s) to use:");
+    else
+        defInfo->setText("This car's own EcuFlash files (in its definitions/ECUFlash): the whole chain, e.g. "
+                         "MeRpMod xml + stock ECU xml + base xml. Add files copies them in.");
+
+    const bool showList = rr || own;     // shared EcuFlash: one line, no file list
+    defList->setVisible(showList);
+    addDefBtn->setVisible(showList);
+    remDefBtn->setVisible(showList);
+    QSignalBlocker block(defList);
+    defList->clear();
+    if (!showList)
+        return;
+    QStringList names;
+    if (!isNew || !own)
+    {
+        // RomRaider: also subfolders (e.g. Romraider/Ecu), but not the logger definitions
+        QDirIterator di(dir, QStringList() << "*.xml" << "*.XML", QDir::Files, QDirIterator::Subdirectories);
+        while (di.hasNext())
+        {
+            QString f = QDir(dir).relativeFilePath(di.next());
+            if (rr && f.split('/').mid(0, f.count('/')).join('/').contains("logger", Qt::CaseInsensitive))
+                continue;
+            if (!removeDefs.contains(QDir(dir).absoluteFilePath(f)))
+                names << f;
+        }
+        std::sort(names.begin(), names.end(), [](const QString &a, const QString &b) {
+            return a.compare(b, Qt::CaseInsensitive) < 0; });
+    }
+    if (own)
+        for (const auto &pd : pendingDefs)
+            if (pd.first == sub && !names.contains(QFileInfo(pd.second).fileName()))
+                names << QFileInfo(pd.second).fileName();
+
+    for (const QString &n : names)
+    {
+        bool pending = false;
+        for (const auto &pd : pendingDefs)
+            if (own && pd.first == sub && QFileInfo(pd.second).fileName() == n)
+                pending = true;
+        QListWidgetItem *it = new QListWidgetItem(n + (pending ? "   (new)" : ""), defList);
+        it->setData(Qt::UserRole, QDir(dir).absoluteFilePath(n));
+        it->setData(Qt::UserRole + 3, n);
+        it->setData(Qt::UserRole + 1, pending ? "pending" : "existing");
+        if (rr)
+        {
+            it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
+            it->setCheckState(rrChecked.contains(n) ? Qt::Checked : Qt::Unchecked);
+        }
+        else if (!own)
+            it->setFlags(it->flags() & ~Qt::ItemIsSelectable);
+    }
+    if (names.isEmpty())
+    {
+        QListWidgetItem *it = new QListWidgetItem(own ? "(no files yet - Add files...)" : "(no .xml files in " + dir + ")", defList);
+        it->setFlags(Qt::NoItemFlags);
+    }
+}
+
+void TmCarDialog::addDefinitions()
+{
+    const bool rr = romraiderRadio->isChecked();
+    const QString sub = rr ? "Romraider" : "ECUFlash";
+    QStringList files = QFileDialog::getOpenFileNames(this, rr ? "Add RomRaider definitions" : "Add EcuFlash definitions",
+                                                      core->filesRoot() + "/definitions/" + sub, "Definitions (*.xml *.XML)");
+    for (const QString &f : files)
+    {
+        pendingDefs << qMakePair(sub, f);
+        if (rr && !rrChecked.contains(QFileInfo(f).fileName()))
+            rrChecked << QFileInfo(f).fileName();
+    }
+    rebuildDefList();
+}
+
+void TmCarDialog::removeDefinition()
+{
+    QListWidgetItem *it = defList->currentItem();
+    if (!it || !(it->flags() & Qt::ItemIsEnabled))
+        return;
+    const QString n = it->data(Qt::UserRole + 3).toString();
+    const QString sub = romraiderRadio->isChecked() ? "Romraider" : "ECUFlash";
+    if (it->data(Qt::UserRole + 1).toString() == "existing")
+        removeDefs << it->data(Qt::UserRole).toString();
+    for (int i = pendingDefs.size() - 1; i >= 0; i--)
+        if (pendingDefs.at(i).first == sub && QFileInfo(pendingDefs.at(i).second).fileName() == n)
+            pendingDefs.removeAt(i);
+    rrChecked.removeAll(n);
+    rebuildDefList();
+}
+
+void TmCarDialog::addRoms()
+{
+    QStringList files = QFileDialog::getOpenFileNames(this, "Add ROM", core->filesRoot() + "/roms",
+                                                      "ROM (*.bin *.BIN *.hex *.HEX);;All files (*)");
+    for (const QString &f : files)
+    {
+        QListWidgetItem *it = new QListWidgetItem(QFileInfo(f).fileName(), romList);
+        it->setData(Qt::UserRole, f);
+    }
+}
+
+void TmCarDialog::pickPicture()
+{
+    // Start where a photo from the phone lands: the car's import/ (Tuning Data Transfer),
+    // else the car's folder; a new car has no folder yet -> Pictures.
+    QString start = QDir::homePath() + "/Pictures";
+    if (!isNew)
+        start = QDir(core->carDir(name) + "/import").exists() ? core->carDir(name) + "/import" : core->carDir(name);
+    if (!QDir(start).exists())
+        start = QDir::homePath();
+    QString f = QFileDialog::getOpenFileName(this, "Menu picture", start,
+                                             "Pictures (*.jpg *.jpeg *.png *.bmp *.gif *.JPG *.JPEG *.PNG *.BMP *.GIF)");
+    if (f.isEmpty())
+        return;
+    QImage img(f);
+    if (img.isNull())
+    {
+        QMessageBox::warning(this, "Menu picture", "Could not open that picture (iPhone HEIC photos: save as JPG first).");
+        return;
+    }
+    TmCropDialog crop(img, this);
+    if (crop.exec() != QDialog::Accepted)
+        return;
+    picResult = crop.result();
+    picLabel->setPixmap(QPixmap::fromImage(picResult.scaled(picLabel->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+}
+
+void TmCarDialog::accept()
+{
+    QString err;
+    if (isNew)
+    {
+        name = TmCore::safeName(nameEdit->text());
+        if (name.isEmpty())
+        {
+            QMessageBox::warning(this, "New car", "Type a name for the car.");
+            return;
+        }
+        if (name != nameEdit->text().trimmed() &&
+            QMessageBox::question(this, "New car", "The folder will be called:\n" + name + "\nOK?",
+                                  QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
+            return;
+    }
+    if (loggerFile->isChecked() && !QFileInfo::exists(loggerEdit->text()))
+    {
+        QMessageBox::warning(this, "Logger definition", "That logger file doesn't exist:\n" + loggerEdit->text());
+        return;
+    }
+    const bool rr = romraiderRadio->isChecked();
+    if (rr && rrChecked.isEmpty() &&
+        QMessageBox::question(this, windowTitle(), "No RomRaider file is ticked. Save anyway?",
+                              QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
+        return;
+
+    TmCar c;
+    c.name = name;
+    int pi = protocolBox->currentIndex();
+    if (pi >= 0 && pi < protocols.size())
+        c.protocol = protocols.at(pi).name;
+    c.flashTransport = flashBox->currentText();
+    c.logTransport = logBox->currentText();
+    c.logProtocol = logProtocolLabel->text();
+    c.defFormat = rr ? "romraider" : "ecuflash";
+    c.defSource = ownCopyCheck->isChecked() ? "own" : "shared";
+    c.romraiderFiles = rr ? rrChecked : QStringList();
+    c.loggerFile = loggerFile->isChecked() ? core->loggerStored(loggerEdit->text()) : QString();
+
+    if (isNew ? !core->createCar(c, &err) : !core->saveCar(c, &err))
+    {
+        QMessageBox::warning(this, windowTitle(), err);
+        return;
+    }
+
+    const QString dir = core->carDir(name);
+    QStringList problems;
+    for (const QString &f : removeDefs)
+        if (!tmRecycle(core->filesRoot(), f))
+            problems << "Could not remove " + f;
+    for (const auto &pd : pendingDefs)
+    {
+        QString dest = dir + "/definitions/" + pd.first + "/" + QFileInfo(pd.second).fileName();
+        if (QFileInfo::exists(dest))
+        {
+            if (QMessageBox::question(this, "Definitions", QFileInfo(dest).fileName() + " is already in this car.\nReplace it? (the old one goes to the Recycle-Bin)",
+                                      QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
+                continue;
+            tmRecycle(core->filesRoot(), dest);
+        }
+        QDir().mkpath(QFileInfo(dest).absolutePath());
+        if (!QFile::copy(pd.second, dest))
+            problems << "Could not copy " + pd.second;
+    }
+    for (int i = 0; i < romList->count(); i++)
+        if (tmCopyIn(romList->item(i)->data(Qt::UserRole).toString(), dir + "/roms").isEmpty())
+            problems << "Could not copy " + romList->item(i)->text();
+
+    if (!picResult.isNull())
+    {
+        const QImage &out = picResult;     // already 640 x 480 from the crop window
+        QString bg = dir + "/background.jpg";
+        if (QFileInfo::exists(bg))
+            tmRecycle(core->filesRoot(), bg);
+        if (!out.save(bg, "JPG", 85))
+            problems << "Could not save the picture";
+    }
+
+    if (!problems.isEmpty())
+        QMessageBox::warning(this, windowTitle(), problems.join("\n"));
+    QDialog::accept();
+}

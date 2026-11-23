@@ -64,3 +64,4 @@ build.log
 rep_*_replica.h
 /.xml
 fastecu-debug.log*
+tunemanager/build/

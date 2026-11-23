@@ -1,0 +1,87 @@
+// Tune Manager - the part with no windows: car folders, car.ini, tunemanager.ini,
+// and switching FastECU's settings (fastecu.cfg) between cars and "None".
+// FastECU never depends on this: it only rewrites settings FastECU already has.
+#pragma once
+
+#include <QString>
+#include <QStringList>
+#include <QList>
+#include <QMap>
+
+// One flash method from protocols.cfg, as in FastECU's "Select protocol" window
+struct TmProtocol
+{
+    QString name;                // e.g. sub_ecu_denso_sh7058_can
+    QString description;         // e.g. Subaru ... 2007+ CAN (SH7058S/1MB)
+    int id = -1;                 // FastECU protocol_id for it (-1 = no vehicle uses it, can't be picked)
+    QStringList flashTransports; // e.g. K-Line, CAN
+    QStringList logTransports;
+    QString logProtocol;         // e.g. SSM
+};
+
+struct TmCar
+{
+    QString name;                // = folder name under TuneManager/
+    QString protocol;            // flash method name (FastECU's Select protocol list)
+    int vehicleId = -1;          // older car.ini: protocol_id when saved
+    QString vehicleText;         // older car.ini: vehicle text
+    QString flashTransport;
+    QString logTransport;
+    QString logProtocol;
+    QString defFormat = "ecuflash";  // ecuflash | romraider
+    QString defSource = "shared";    // shared = FastECU-Files/definitions | own = the car's definitions/
+    QStringList romraiderFiles;      // RomRaider: file names picked (in the shared or own Romraider folder)
+    QString loggerFile;          // "" = Default (the logger file "None" uses)
+};
+
+class TmCore
+{
+public:
+    // filesRoot = FastECU-Files folder; cfgFile = FastECU's fastecu.cfg ("" = find it)
+    bool init(const QString &filesRoot, const QString &cfgFile, QString *err);
+
+    QString filesRoot() const { return m_root; }
+    QString tmDir() const { return m_root + "/TuneManager"; }
+    QString carDir(const QString &car) const { return tmDir() + "/" + car; }
+    QString cfgFile() const { return m_cfg; }
+
+    QStringList cars() const;                  // folders with a car.ini, sorted
+    QString activeCar() const;                 // "" = None
+    bool loadCar(const QString &name, TmCar &c) const;
+    bool saveCar(const TmCar &c, QString *err) const;
+    bool createCar(const TmCar &c, QString *err) const;   // folders + about.txt + car.ini
+
+    QList<TmProtocol> protocols() const;       // from protocols.cfg next to fastecu.cfg, sorted by name
+    int protocolId(const TmCar &c) const;      // protocol_id to write (-1 = leave FastECU's)
+    QString protocolOfId(int id) const;        // protocol name for a protocol_id
+
+    // Definition folders (shared or the car's own). Shared EcuFlash = the folder None uses.
+    QString sharedEcuflashDir() const;
+    QString ecuflashDir(const TmCar &c) const;
+    QString romraiderDir(const TmCar &c) const;
+    QStringList romraiderPaths(const TmCar &c) const;   // full paths of the picked files that exist
+
+    bool fastEcuRunning() const;
+    bool use(const QString &car, QString *err);    // switch FastECU to a car ("" = None)
+
+    // For the FastECU launchers: checks the active car still exists (else switches back to
+    // None and sets *note), returns the folder to use as FASTECU_FILES.
+    QString filesDirForLaunch(QString *note);
+
+    // Current FastECU values (same keys as switchKeys()), for showing / pre-filling
+    bool readCfg(QMap<QString, QStringList> &out, QString *err) const;
+    static QStringList switchKeys();
+
+    QString loggerAbs(const QString &stored) const;   // car.ini value -> full path ("" stays "")
+    QString loggerStored(const QString &abs) const;   // full path -> car.ini value (relative if inside FastECU-Files)
+    static QString safeName(const QString &name);
+
+private:
+    QString m_root;
+    QString m_cfg;
+    QString iniFile() const { return tmDir() + "/tunemanager.ini"; }
+    bool writeCfg(const QMap<QString, QStringList> &values, QString *err) const;
+    QMap<QString, QStringList> carValues(const TmCar &c) const;
+    struct CarModel { int id; QString text; QString protocol; };
+    QList<CarModel> carModels(QMap<QString, TmProtocol> *protos) const;
+};

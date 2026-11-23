@@ -1,0 +1,92 @@
+// Tune Manager for FastECU
+//
+//   tunemanager                         the window
+//   tunemanager --files-dir             for the FastECU launchers: prints the folder to use as
+//                                       FASTECU_FILES (active car, or FastECU-Files for None);
+//                                       if the active car's folder is gone, switches back to None
+//   tunemanager --use "<car>" | none    switch without the window
+//   tunemanager --list                  list cars, active one marked
+//
+// Options:  --files <FastECU-Files folder>   (default: $FASTECU_FILES_ROOT, else ~/FastECU-Files)
+//           --cfg <fastecu.cfg>               (default: newest ~/.config/FastECU/<version>/config/fastecu.cfg)
+
+#include <QApplication>
+#include <QCoreApplication>
+#include <QMessageBox>
+#include <QDir>
+#include <cstdio>
+#include <cstring>
+#include "tm_core.h"
+#include "tm_window.h"
+
+int main(int argc, char *argv[])
+{
+    QString files, cfg, use, mode;
+    for (int i = 1; i < argc; i++)
+    {
+        QString a = QString::fromLocal8Bit(argv[i]);
+        if (a == "--files" && i + 1 < argc) files = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--cfg" && i + 1 < argc) cfg = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--use" && i + 1 < argc) { mode = "use"; use = QString::fromLocal8Bit(argv[++i]); }
+        else if (a == "--files-dir") mode = "files-dir";
+        else if (a == "--list") mode = "list";
+    }
+    if (files.isEmpty())
+        files = qEnvironmentVariableIsSet("FASTECU_FILES_ROOT") ? qEnvironmentVariable("FASTECU_FILES_ROOT")
+                                                                : QDir::homePath() + "/FastECU-Files";
+
+    if (!mode.isEmpty())
+    {
+        QCoreApplication app(argc, argv);
+        TmCore core;
+        QString err;
+        if (!core.init(files, cfg, &err))
+        {
+            fprintf(stderr, "tunemanager: %s\n", qPrintable(err));
+            if (mode == "files-dir")
+                printf("%s\n", qPrintable(QDir(files).absolutePath()));   // launcher still gets FastECU-Files
+            return 1;
+        }
+        if (mode == "files-dir")
+        {
+            QString note;
+            QString dir = core.filesDirForLaunch(&note);
+            if (!note.isEmpty())
+                fprintf(stderr, "%s\n", qPrintable(note));
+            printf("%s\n", qPrintable(dir));
+            return 0;
+        }
+        if (mode == "list")
+        {
+            const QString active = core.activeCar();
+            printf("%s None (FastECU-Files)\n", active.isEmpty() ? "*" : " ");
+            for (const QString &c : core.cars())
+                printf("%s %s\n", c == active ? "*" : " ", qPrintable(c));
+            return 0;
+        }
+        if (mode == "use")
+        {
+            QString car = (use.compare("none", Qt::CaseInsensitive) == 0) ? QString() : use;
+            if (!core.use(car, &err))
+            {
+                fprintf(stderr, "tunemanager: %s\n", qPrintable(err));
+                return 1;
+            }
+            printf("FastECU set to %s\n", car.isEmpty() ? "None (FastECU-Files)" : qPrintable(car));
+            return 0;
+        }
+    }
+
+    QApplication app(argc, argv);
+    app.setApplicationName("Tune Manager");
+    TmCore core;
+    QString err;
+    if (!core.init(files, cfg, &err))
+    {
+        QMessageBox::critical(nullptr, "Tune Manager", err);
+        return 1;
+    }
+    TmWindow w(&core);
+    w.show();
+    return app.exec();
+}
