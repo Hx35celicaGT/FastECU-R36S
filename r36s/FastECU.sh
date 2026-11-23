@@ -19,7 +19,7 @@ LOG="$PKG/fastecu-debug.log"
 # the menu's copy end right away.
 if [ -z "${FASTECU_DETACHED:-}" ]; then
     systemd-run --unit=fastecu-r36s --collect --setenv=FASTECU_DETACHED=1 \
-        /bin/bash "$HERE/$(basename "$0")" > "$PKG/fastecu-start.log" 2>&1
+          /bin/bash "$HERE/$(basename "$0")" "$@" > "$PKG/fastecu-start.log" 2>&1
     exit 0
 fi
 
@@ -97,6 +97,15 @@ run() {   # run a bundled program with the bundled libraries only
     "$LOADER" --library-path "$APPDIR/lib" --argv0 "$(basename "$1")" "$@"
 }
 
+
+# Tune Manager: logging setup (log_setup.txt, log_setups/, CSV tables) from the active car's
+# folder, or FastECU-Files for None. Also switches back to None if that car's folder is gone.
+if [ -f "$APPDIR/tunemanager" ]; then
+    TM_DIR="$(run "$APPDIR/tunemanager" --files "$FASTECU_FILES" --files-dir)"
+    [ -d "$TM_DIR" ] && export FASTECU_FILES="$TM_DIR"
+    echo "Tune Manager: FASTECU_FILES=$FASTECU_FILES"
+fi
+
 # ---------- find the gamepad ----------
 # The built-in gamepad is the input device with a joystick handler (jsN).
 # Its event number can differ between boards, so look it up instead of
@@ -136,7 +145,7 @@ GP=$!
 sleep 1
 
 cd "$APPDIR" || exit 1
-run "$APPDIR/FastECU" &
+run "$APPDIR/FastECU" "$@" &     # "$@" = a ROM to open (Tune Manager > Open in FastECU)
 FE=$!
 
 # Stop when either one ends:

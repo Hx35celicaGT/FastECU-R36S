@@ -5,6 +5,7 @@
 #include <QImage>
 #include <QFileSystemWatcher>
 #include <QTimer>
+#include <functional>
 #include "tm_core.h"
 
 class QLabel;
@@ -14,8 +15,11 @@ class QLineEdit;
 class QComboBox;
 class QRadioButton;
 class QCheckBox;
+class QHBoxLayout;
 class QTabWidget;
 class QTreeWidget;
+class QPlainTextEdit;
+class TmKeyboard;
 
 // Main window: car list ("None" first), details, New / Edit / Use / Open folder.
 class TmWindow : public QWidget
@@ -23,13 +27,22 @@ class TmWindow : public QWidget
     Q_OBJECT
 public:
     explicit TmWindow(TmCore *core, QWidget *parent = nullptr);
+    // R36S: full screen, D-pad friendly; Use / Open in FastECU end Tune Manager (the launcher
+    // script does the menu picture + name, or starts FastECU with the ROM written to openRomFile)
+    void setR36s(const QString &openRomFile);
 
 private:
     TmCore *core;
     QLabel *activeLabel;
     QListWidget *carList;
     QLabel *details;
-    QPushButton *editBtn, *useBtn, *folderBtn;
+    QPushButton *newBtn, *editBtn, *useBtn, *folderBtn;
+    QLabel *hintLabel;
+    QHBoxLayout *btnRow;
+    bool r36s = false;
+    QString openRomFile;
+    void finishR36s(const QString &text);     // black "Loading ..." screen, then quit
+    bool eventFilter(QObject *obj, QEvent *ev) override;
     QTabWidget *tabs;
     QTreeWidget *tunesList, *logsList;
     QList<QWidget *> fileButtons;     // Add / Delete / Open folder on the Tunes + Logs tabs
@@ -49,6 +62,22 @@ private:
     void addFiles(QTreeWidget *list, const QString &sub, const QString &filter);
     void deleteFiles(QTreeWidget *list, const QString &sub, const QString &filter);
     void openInFastEcu(QTreeWidget *list);
+
+    // Notes (About My Tune) - the car's about.txt
+    QPlainTextEdit *notesEdit;
+    QLabel *notesStatus;
+    TmKeyboard *notesKeyboard;
+    QPushButton *notesKbBtn;
+    QString notesCar;               // car whose about.txt is in the editor ("" = none)
+    QWidget *makeNotesTab();
+    void loadNotes(const QString &car);
+    bool saveNotes();               // false only if writing failed
+    void addRevisionHeadings();     // a heading for every ROM in roms/ that has none yet
+    void jumpToRom(const QString &file);
+    void addNote();
+    QString selectedRom() const;
+protected:
+    void closeEvent(QCloseEvent *e) override;
 };
 
 // New car / Edit car
@@ -110,4 +139,26 @@ public:
     QImage result() const;
 private:
     TmCropView *view;
+};
+
+// On-screen keyboard (R36S D-pad: arrows move, Enter/Y presses; PC: click or type)
+class TmKeyboard : public QWidget
+{
+public:
+    explicit TmKeyboard(QWidget *parent = nullptr);
+    std::function<void(const QString &)> onKey;   // a character, or "Del", "Enter", "Done", "Space"
+    QSize sizeHint() const override;
+protected:
+    void paintEvent(QPaintEvent *) override;
+    void keyPressEvent(QKeyEvent *e) override;
+    void mousePressEvent(QMouseEvent *e) override;
+private:
+    struct Key { QString text; int row; double col; double width; };
+    QList<Key> keys;
+    int at = 0;
+    bool shift = false;
+    QRectF keyRect(const Key &k) const;
+    QString shown(const Key &k) const;
+    void step(int dr, int dc);
+    void press(int i);
 };

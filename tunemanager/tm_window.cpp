@@ -28,6 +28,15 @@
 #include <QTreeWidget>
 #include <QHeaderView>
 #include <QLocale>
+#include <QPlainTextEdit>
+#include <QTextBlock>
+#include <QShortcut>
+#include <QCloseEvent>
+#include <QRegularExpression>
+#include <QTextStream>
+#include <QSaveFile>
+#include <QFontDatabase>
+#include <QKeyEvent>
 #include <QDirIterator>
 #include <algorithm>
 #include <QSlider>
@@ -86,6 +95,7 @@ TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
     tabs->addTab(sa, "Car");
     tabs->addTab(makeFileTab(tunesList, "roms", "*.bin *.BIN *.hex *.HEX"), "Tunes");
     tabs->addTab(makeFileTab(logsList, "datalogs", "*.csv *.CSV"), "Logs");
+    tabs->addTab(makeNotesTab(), "Notes");
     mid->addWidget(tabs, 2);
 
     // Lists update by themselves when FastECU saves a tune / writes a log
@@ -94,11 +104,11 @@ TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
     refreshTimer->setSingleShot(true);
     refreshTimer->setInterval(500);
     connect(watcher, &QFileSystemWatcher::directoryChanged, refreshTimer, QOverload<>::of(&QTimer::start));
-    connect(refreshTimer, &QTimer::timeout, this, [this]() { refreshFileLists(); });
+    connect(refreshTimer, &QTimer::timeout, this, [this]() { refreshFileLists(); addRevisionHeadings(); });
     lay->addLayout(mid, 1);
 
-    QHBoxLayout *btns = new QHBoxLayout;
-    QPushButton *newBtn = new QPushButton("New car...");
+    QHBoxLayout *btns = btnRow = new QHBoxLayout;
+    newBtn = new QPushButton("New car...");
     editBtn = new QPushButton("Edit car...");
     useBtn = new QPushButton("Use this car");
     folderBtn = new QPushButton("Open folder");
@@ -109,9 +119,9 @@ TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
     btns->addWidget(useBtn);
     lay->addLayout(btns);
 
-    QLabel *hint = new QLabel("FastECU reads these settings when it starts: close FastECU before switching, start it after.");
-    hint->setWordWrap(true);
-    lay->addWidget(hint);
+    hintLabel = new QLabel("FastECU reads these settings when it starts: close FastECU before switching, start it after.");
+    hintLabel->setWordWrap(true);
+    lay->addWidget(hintLabel);
 
     connect(carList, &QListWidget::currentRowChanged, this, [this]() { showDetails(); });
     connect(carList, &QListWidget::itemDoubleClicked, this, [this]() { useCar(); });
@@ -162,6 +172,12 @@ void TmWindow::showDetails()
     useBtn->setEnabled(!isActive);
     tabs->setTabEnabled(1, !car.isEmpty());
     tabs->setTabEnabled(2, !car.isEmpty());
+    tabs->setTabEnabled(3, !car.isEmpty());
+    if (car != notesCar)
+    {
+        saveNotes();
+        loadNotes(car);
+    }
     if (car.isEmpty())
         tabs->setCurrentIndex(0);
     else
@@ -307,6 +323,11 @@ void TmWindow::useCar()
         return;
     }
     refresh(car);
+    if (r36s)
+    {
+        finishR36s("Loading Tune Files");    // back to the menu with this car's picture
+        return;
+    }
     QMessageBox::information(this, "Tune Manager",
         "FastECU is now set to " + (car.isEmpty() ? QString(NONE_TEXT) : car) + ".\nStart FastECU to use it.");
 }
@@ -371,6 +392,9 @@ QWidget *TmWindow::makeFileTab(QTreeWidget *&list, const QString &sub, const QSt
         b->addWidget(openEcu);
         connect(openEcu, &QPushButton::clicked, this, [=]() { openInFastEcu(lst); });
         connect(lst, &QTreeWidget::itemDoubleClicked, this, [=]() { openInFastEcu(lst); });
+        connect(lst, &QTreeWidget::currentItemChanged, this, [=](QTreeWidgetItem *it) {
+            if (it) jumpToRom(it->text(0));
+        });
     }
     l->addLayout(b);
     connect(add, &QPushButton::clicked, this, [=]() { addFiles(lst, sub, filter); });
@@ -476,8 +500,428 @@ void TmWindow::openInFastEcu(QTreeWidget *list)
         refresh(car);
         tabs->setCurrentIndex(1);
     }
+    if (r36s)
+    {
+        // The launcher starts FastECU with this ROM once Tune Manager has closed
+        QFile f(openRomFile);
+        if (openRomFile.isEmpty() || !f.open(QFile::WriteOnly | QFile::Truncate))
+        {
+            QMessageBox::warning(this, "Open in FastECU", "Could not hand the ROM to the launcher.");
+            return;
+        }
+        f.write(rom.toUtf8());
+        f.close();
+        finishR36s("Starting FastECU");
+        return;
+    }
     if (!core->startFastEcu(rom, &how, &err))
         QMessageBox::warning(this, "Open in FastECU", err);
+}
+
+// ---------------------------------------------------------------- Notes (About My Tune)
+
+QWidget *TmWindow::makeNotesTab()
+{
+    QWidget *w = new QWidget;
+    QVBoxLayout *l = new QVBoxLayout(w);
+    notesEdit = new QPlainTextEdit;
+    notesEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    notesEdit->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+    notesEdit->setTabChangesFocus(true);     // Tab / R1 moves on instead of typing a tab
+    l->addWidget(notesEdit, 1);
+    notesKeyboard = new TmKeyboard;
+    notesKeyboard->setVisible(false);
+    l->addWidget(notesKeyboard);
+    QHBoxLayout *b = new QHBoxLayout;
+    QPushButton *addBtn = new QPushButton("Add note...");
+    addBtn->setToolTip("One line with the time, under the selected tune's heading");
+    notesKbBtn = new QPushButton("Keyboard");
+    notesKbBtn->setCheckable(true);
+    QPushButton *saveBtn = new QPushButton("Save");
+    notesStatus = new QLabel;
+    b->addWidget(addBtn);
+    b->addWidget(notesKbBtn);
+    b->addWidget(notesStatus, 1);
+    b->addWidget(saveBtn);
+    l->addLayout(b);
+
+    connect(addBtn, &QPushButton::clicked, this, [this]() { addNote(); });
+    connect(saveBtn, &QPushButton::clicked, this, [this]() { saveNotes(); });
+    connect(notesKbBtn, &QPushButton::toggled, this, [this](bool on) {
+        notesKeyboard->setVisible(on);
+        if (on) notesKeyboard->setFocus(); else notesEdit->setFocus();
+    });
+    notesKeyboard->onKey = [this](const QString &k) {      // keyboard types into the note
+        if (k == "Done") { notesKbBtn->setChecked(false); return; }
+        if (k == "Del") notesEdit->textCursor().deletePreviousChar();
+        else if (k == "Enter") notesEdit->insertPlainText("\n");
+        else if (k == "Space") notesEdit->insertPlainText(" ");
+        else notesEdit->insertPlainText(k);
+        notesEdit->ensureCursorVisible();
+    };
+    connect(notesEdit, &QPlainTextEdit::modificationChanged, this, [this](bool m) {
+        notesStatus->setText(m ? "not saved" : "saved");
+    });
+    QShortcut *ctrlS = new QShortcut(QKeySequence::Save, this);
+    connect(ctrlS, &QShortcut::activated, this, [this]() { saveNotes(); });
+    return w;
+}
+
+void TmWindow::loadNotes(const QString &car)
+{
+    notesCar = car;
+    QSignalBlocker b(notesEdit);
+    notesEdit->clear();
+    if (car.isEmpty())
+        return;
+    QFile f(core->carDir(car) + "/about.txt");
+    if (f.open(QFile::ReadOnly | QFile::Text))
+        notesEdit->setPlainText(QString::fromUtf8(f.readAll()));
+    else
+        notesEdit->setPlainText("== " + car + " ==\n\n== BUILD ==\nTurbo:\nInjectors:\nFuel:\nMAF:\nMods:\n\n== CHANGE LOG ==\n");
+    notesEdit->document()->setModified(false);
+    notesStatus->setText("saved");
+    addRevisionHeadings();
+}
+
+bool TmWindow::saveNotes()
+{
+    if (notesCar.isEmpty() || !notesEdit->document()->isModified())
+        return true;
+    QSaveFile f(core->carDir(notesCar) + "/about.txt");
+    if (!f.open(QFile::WriteOnly | QFile::Text))
+    {
+        QMessageBox::warning(this, "Notes", "Could not save " + f.fileName());
+        return false;
+    }
+    f.write(notesEdit->toPlainText().toUtf8());
+    if (!f.commit())
+    {
+        QMessageBox::warning(this, "Notes", "Could not save " + f.fileName());
+        return false;
+    }
+    notesEdit->document()->setModified(false);
+    return true;
+}
+
+// "-- V9  E2VG221D_V9_2026-11-22_22h40.bin  (2026-11-22) --" for every ROM in roms/ that the
+// note doesn't mention yet, newest at the top of the change log. Deleted ROMs keep their heading.
+void TmWindow::addRevisionHeadings()
+{
+    if (notesCar.isEmpty())
+        return;
+    const QString text = notesEdit->toPlainText();
+    QFileInfoList roms = QDir(core->carDir(notesCar) + "/roms")
+            .entryInfoList(QStringList() << "*.bin" << "*.BIN" << "*.hex" << "*.HEX", QDir::Files, QDir::Time | QDir::Reversed);
+    QStringList lines;      // oldest first; each is inserted at the top -> newest ends up first
+    for (const QFileInfo &fi : roms)
+    {
+        if (text.contains(fi.fileName()))
+            continue;
+        QRegularExpressionMatch m = QRegularExpression("_V(\\d+)_").match(fi.fileName());
+        QString v = m.hasMatch() ? "V" + m.captured(1) + "  " : QString();
+        lines << "-- " + v + fi.fileName() + "  (" + fi.lastModified().toString("yyyy-MM-dd") + ") --";
+    }
+    if (lines.isEmpty())
+        return;
+
+    QTextDocument *doc = notesEdit->document();
+    QTextBlock log;
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next())
+        if (b.text().trimmed().startsWith("== CHANGE LOG"))
+            log = b;
+    QTextCursor c(doc);
+    c.beginEditBlock();
+    if (!log.isValid())
+    {
+        c.movePosition(QTextCursor::End);
+        c.insertText((doc->toPlainText().endsWith('\n') || doc->isEmpty() ? QString() : QString("\n")) + "\n== CHANGE LOG ==");
+        log = doc->lastBlock();
+    }
+    for (const QString &h : lines)
+    {
+        c.setPosition(log.position() + log.length() - 1);   // end of the CHANGE LOG line
+        c.insertText("\n" + h);
+    }
+    c.endEditBlock();
+    saveNotes();        // headings are kept even if the note is never touched
+}
+
+QString TmWindow::selectedRom() const
+{
+    QTreeWidgetItem *it = tunesList->currentItem();
+    return it ? it->text(0) : QString();
+}
+
+void TmWindow::jumpToRom(const QString &file)
+{
+    if (file.isEmpty())
+        return;
+    QTextCursor c = notesEdit->document()->find(file);
+    if (c.isNull())
+        return;
+    c.movePosition(QTextCursor::StartOfBlock);
+    notesEdit->setTextCursor(c);
+    notesEdit->centerCursor();
+}
+
+// One line with the date + time, at the end of the selected tune's section
+// (or the newest one when no tune is picked).
+void TmWindow::addNote()
+{
+    if (notesCar.isEmpty())
+        return;
+    QDialog dlg(this);
+    dlg.setWindowTitle("Add note");
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    const QString rom = selectedRom();
+    lay->addWidget(new QLabel(rom.isEmpty() ? QString("Note for the newest tune:") : "Note for " + rom + ":"));
+    QLineEdit *edit = new QLineEdit;
+    lay->addWidget(edit);
+    TmKeyboard *kb = new TmKeyboard;
+    lay->addWidget(kb);
+    QLabel *hint = new QLabel("Type, or use the keys: arrows move, Enter presses. Done = add the note, Esc = cancel.");
+    hint->setWordWrap(true);
+    lay->addWidget(hint);
+    kb->onKey = [&](const QString &k) {
+        if (k == "Done" || k == "Enter") { dlg.accept(); return; }
+        QString t = edit->text();
+        if (k == "Del") t.chop(1);
+        else if (k == "Space") t += ' ';
+        else t += k;
+        edit->setText(t);
+    };
+    connect(edit, &QLineEdit::returnPressed, &dlg, &QDialog::accept);
+    edit->setFocus();
+    dlg.resize(620, 330);
+    if (dlg.exec() != QDialog::Accepted || edit->text().trimmed().isEmpty())
+        return;
+
+    const QString line = QDateTime::currentDateTime().toString("MM-dd hh:mm") + "  " + edit->text().trimmed();
+    addRevisionHeadings();
+    QTextDocument *doc = notesEdit->document();
+
+    // Find the section: the selected tune's heading, else the first heading in the change log
+    QTextBlock head;
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next())
+    {
+        const QString t = b.text().trimmed();
+        if (!t.startsWith("-- "))
+            continue;
+        if (rom.isEmpty() ? true : t.contains(rom)) { head = b; break; }
+    }
+    QTextCursor c(doc);
+    if (head.isValid())
+    {
+        QTextBlock last = head;     // last line before the next heading / section
+        for (QTextBlock b = head.next(); b.isValid(); b = b.next())
+        {
+            const QString t = b.text().trimmed();
+            if (t.startsWith("-- ") || t.startsWith("== "))
+                break;
+            if (!t.isEmpty())
+                last = b;
+        }
+        c.setPosition(last.position() + last.length() - 1);
+        c.insertText("\n" + line);
+    }
+    else
+    {
+        c.movePosition(QTextCursor::End);
+        c.insertText((doc->toPlainText().endsWith('\n') ? QString() : QString("\n")) + line);
+    }
+    notesEdit->setTextCursor(c);
+    notesEdit->centerCursor();
+    saveNotes();
+    tabs->setCurrentIndex(3);
+}
+
+void TmWindow::setR36s(const QString &openFile)
+{
+    r36s = true;
+    openRomFile = openFile;
+    newBtn->hide();             // making / editing cars needs typing + file picking: on the PC
+    editBtn->hide();
+    folderBtn->hide();
+    QPushButton *quit = new QPushButton("Quit");
+    btnRow->addWidget(quit);
+    carList->setMinimumWidth(150);
+    carList->setMaximumWidth(190);
+    connect(quit, &QPushButton::clicked, this, &QWidget::close);
+    QShortcut *esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    connect(esc, &QShortcut::activated, this, &QWidget::close);
+    hintLabel->setText("L1/R1 = next part   D-pad = move   Y = choose   B = quit");
+    for (QPushButton *b : findChildren<QPushButton *>())
+        b->setText(b->text().remove("..."));
+    // Y (Enter) presses a button, uses a car, opens a tune
+    for (QWidget *w : findChildren<QPushButton *>())
+        w->installEventFilter(this);
+    carList->installEventFilter(this);
+    tunesList->installEventFilter(this);
+    for (QPushButton *b : findChildren<QPushButton *>())
+        if (b->text().startsWith("Open in FastECU") || b->text() == "Delete" || b->text() == "Add")
+            if (b->text() == "Add") b->hide();      // adding tunes / logs from other folders: PC
+    for (QPushButton *b : findChildren<QPushButton *>())
+        if (b->text() == "Open folder")
+            b->hide();                              // no file manager on the R36S
+    carList->setFocus();
+}
+
+bool TmWindow::eventFilter(QObject *obj, QEvent *ev)
+{
+    if (r36s && ev->type() == QEvent::KeyPress)
+    {
+        int k = static_cast<QKeyEvent *>(ev)->key();
+        if (k == Qt::Key_Return || k == Qt::Key_Enter)
+        {
+            if (QPushButton *b = qobject_cast<QPushButton *>(obj)) { b->click(); return true; }
+            if (obj == carList) { useCar(); return true; }
+            if (obj == tunesList) { openInFastEcu(tunesList); return true; }
+        }
+    }
+    return QWidget::eventFilter(obj, ev);
+}
+
+void TmWindow::finishR36s(const QString &text)
+{
+    saveNotes();
+    QLabel *cover = new QLabel(text, this);
+    cover->setAlignment(Qt::AlignCenter);
+    cover->setStyleSheet("background: black; color: white; font-size: 28px;");
+    cover->setGeometry(rect());
+    cover->show();
+    cover->raise();
+    cover->repaint();
+    // the last picture stays on the screen while the menu (or FastECU) starts
+    QTimer::singleShot(300, qApp, &QCoreApplication::quit);
+}
+
+void TmWindow::closeEvent(QCloseEvent *e)
+{
+    saveNotes();
+    QWidget::closeEvent(e);
+}
+
+// ---------------------------------------------------------------- on-screen keyboard
+
+TmKeyboard::TmKeyboard(QWidget *parent) : QWidget(parent)
+{
+    const QStringList rows = { "1234567890-", "qwertyuiop/", "asdfghjkl:'", "zxcvbnm,.%+" };
+    for (int r = 0; r < rows.size(); r++)
+        for (int i = 0; i < rows.at(r).size(); i++)
+            keys << Key{ QString(rows.at(r).at(i)), r, double(i), 1.0 };
+    keys << Key{ "Shift", 4, 0, 2 } << Key{ "Space", 4, 2, 4 } << Key{ "Del", 4, 6, 1.5 }
+         << Key{ "Enter", 4, 7.5, 1.5 } << Key{ "Done", 4, 9, 2 };
+    setFocusPolicy(Qt::StrongFocus);
+    setMinimumHeight(150);
+}
+
+QSize TmKeyboard::sizeHint() const { return QSize(560, 170); }
+
+QRectF TmKeyboard::keyRect(const Key &k) const
+{
+    const double kw = width() / 11.0, kh = height() / 5.0;
+    return QRectF(k.col * kw + 2, k.row * kh + 2, k.width * kw - 4, kh - 4);
+}
+
+QString TmKeyboard::shown(const Key &k) const
+{
+    if (k.text.size() != 1)
+        return k.text;
+    if (!shift)
+        return k.text;
+    static const QString from = "1234567890-/:'.,%+", to = "!@#$&*()=_?;\"><~^ ";
+    int i = from.indexOf(k.text);
+    return i >= 0 && to.at(i) != ' ' ? QString(to.at(i)) : k.text.toUpper();
+}
+
+void TmKeyboard::paintEvent(QPaintEvent *)
+{
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    for (int i = 0; i < keys.size(); i++)
+    {
+        const Key &k = keys.at(i);
+        QRectF r = keyRect(k);
+        bool sel = (i == at) && hasFocus();
+        p.setPen(palette().color(QPalette::Mid));
+        p.setBrush(sel ? palette().color(QPalette::Highlight)
+                       : (k.text == "Shift" && shift ? palette().color(QPalette::Midlight) : palette().color(QPalette::Button)));
+        p.drawRoundedRect(r, 4, 4);
+        p.setPen(sel ? palette().color(QPalette::HighlightedText) : palette().color(QPalette::ButtonText));
+        p.drawText(r, Qt::AlignCenter, shown(k));
+    }
+}
+
+void TmKeyboard::step(int dr, int dc)
+{
+    const Key &cur = keys.at(at);
+    if (dc)
+    {
+        // same row, next / previous key (wraps)
+        QList<int> row;
+        for (int i = 0; i < keys.size(); i++)
+            if (keys.at(i).row == cur.row) row << i;
+        int pos = row.indexOf(at);
+        at = row.at((pos + dc + row.size()) % row.size());
+    }
+    else
+    {
+        int r = (cur.row + dr + 5) % 5;
+        double centre = cur.col + cur.width / 2;
+        int best = at;
+        double bd = 1e9;
+        for (int i = 0; i < keys.size(); i++)
+            if (keys.at(i).row == r)
+            {
+                double d = qAbs(keys.at(i).col + keys.at(i).width / 2 - centre);
+                if (d < bd) { bd = d; best = i; }
+            }
+        at = best;
+    }
+    update();
+}
+
+void TmKeyboard::press(int i)
+{
+    if (i < 0 || i >= keys.size())
+        return;
+    at = i;
+    const QString t = keys.at(i).text;
+    if (t == "Shift") { shift = !shift; update(); return; }
+    if (onKey) onKey(t.size() == 1 ? shown(keys.at(i)) : t);
+    if (t.size() == 1 && shift) shift = false;   // capital for one letter
+    update();
+}
+
+void TmKeyboard::keyPressEvent(QKeyEvent *e)
+{
+    switch (e->key())
+    {
+    case Qt::Key_Left:  step(0, -1); break;
+    case Qt::Key_Right: step(0, 1); break;
+    case Qt::Key_Up:    step(-1, 0); break;
+    case Qt::Key_Down:  step(1, 0); break;
+    case Qt::Key_Return: case Qt::Key_Enter: press(at); break;
+    case Qt::Key_Backspace: if (onKey) onKey("Del"); break;
+    case Qt::Key_Space: if (onKey) onKey("Space"); break;
+    default:
+        if (e->text().size() == 1 && e->text().at(0).isPrint() && onKey)   // a real keyboard types too
+            onKey(e->text());
+        else
+            QWidget::keyPressEvent(e);
+    }
+}
+
+void TmKeyboard::mousePressEvent(QMouseEvent *e)
+{
+    setFocus();
+    for (int i = 0; i < keys.size(); i++)
+        if (keyRect(keys.at(i)).contains(e->pos()))
+        {
+            press(i);
+            return;
+        }
 }
 
 // ================================================================= picture crop

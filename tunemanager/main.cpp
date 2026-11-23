@@ -7,6 +7,8 @@
 //   tunemanager --use "<car>" | none    switch without the window
 //   tunemanager --list                  list cars, active one marked
 //   tunemanager --open <rom.bin>        start FastECU with that ROM open (FastECU must be closed)
+//   tunemanager --active                print the active car ("" = None)
+//   tunemanager --r36s [--open-file F]  R36S: full screen, D-pad; Open in FastECU writes the ROM to F
 //
 // Options:  --files <FastECU-Files folder>   (default: $FASTECU_FILES_ROOT, else ~/FastECU-Files)
 //           --cfg <fastecu.cfg>               (default: newest ~/.config/FastECU/<version>/config/fastecu.cfg)
@@ -22,7 +24,8 @@
 
 int main(int argc, char *argv[])
 {
-    QString files, cfg, use, mode;
+    QString files, cfg, use, mode, openFile;
+    bool r36s = false;
     for (int i = 1; i < argc; i++)
     {
         QString a = QString::fromLocal8Bit(argv[i]);
@@ -31,6 +34,9 @@ int main(int argc, char *argv[])
         else if (a == "--use" && i + 1 < argc) { mode = "use"; use = QString::fromLocal8Bit(argv[++i]); }
         else if (a == "--files-dir") mode = "files-dir";
         else if (a == "--list") mode = "list";
+        else if (a == "--active") mode = "active";
+        else if (a == "--r36s") r36s = true;
+        else if (a == "--open-file" && i + 1 < argc) openFile = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--open" && i + 1 < argc) { mode = "open"; use = QString::fromLocal8Bit(argv[++i]); }
     }
     if (files.isEmpty())
@@ -64,6 +70,11 @@ int main(int argc, char *argv[])
             printf("%s None (FastECU-Files)\n", active.isEmpty() ? "*" : " ");
             for (const QString &c : core.cars())
                 printf("%s %s\n", c == active ? "*" : " ", qPrintable(c));
+            return 0;
+        }
+        if (mode == "active")
+        {
+            printf("%s\n", qPrintable(core.activeCar()));
             return 0;
         }
         if (mode == "open")
@@ -100,6 +111,12 @@ int main(int argc, char *argv[])
         return 1;
     }
     TmWindow w(&core);
-    w.show();
+    if (r36s)
+    {
+        w.setR36s(openFile);
+        w.showFullScreen();
+    }
+    else
+        w.show();
     return app.exec();
 }
