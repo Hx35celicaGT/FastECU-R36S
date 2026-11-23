@@ -3,6 +3,8 @@
 #include <QWidget>
 #include <QDialog>
 #include <QImage>
+#include <QFileSystemWatcher>
+#include <QTimer>
 #include "tm_core.h"
 
 class QLabel;
@@ -31,6 +33,9 @@ private:
     QTabWidget *tabs;
     QTreeWidget *tunesList, *logsList;
     QList<QWidget *> fileButtons;     // Add / Delete / Open folder on the Tunes + Logs tabs
+    QFileSystemWatcher *watcher;      // the car's roms/ + datalogs/: lists update by themselves
+    QTimer *refreshTimer;
+    void refreshFileLists();
 
     QString selectedCar() const;   // "" = None
     void refresh(const QString &select = QString());
@@ -43,6 +48,7 @@ private:
     void fillFiles(QTreeWidget *list, const QString &sub, const QString &filter);
     void addFiles(QTreeWidget *list, const QString &sub, const QString &filter);
     void deleteFiles(QTreeWidget *list, const QString &sub, const QString &filter);
+    void openInFastEcu(QTreeWidget *list);
 };
 
 // New car / Edit car
@@ -67,8 +73,15 @@ private:
     QLabel *defInfo;
     QListWidget *defList;
     QPushButton *addDefBtn, *remDefBtn;
-    QRadioButton *loggerDefault, *loggerFile;
-    QLineEdit *loggerEdit;
+    QRadioButton *loggerDefault, *loggerFromList;
+    QCheckBox *loggerOwnCheck;
+    QLabel *loggerInfo;
+    QListWidget *loggerList;
+    QPushButton *loggerAddBtn, *loggerRemBtn;
+    QString loggerChosen;           // file name picked in the list
+    QStringList pendingLoggers;     // own copy: files to copy in on OK
+    QStringList removeLoggers;      // own copy: files to move to the Recycle-Bin on OK
+    void rebuildLoggerList();
     QListWidget *romList;
     QLabel *picLabel;
     QImage picResult;             // 640x480 picture picked + cropped this time (null = keep)

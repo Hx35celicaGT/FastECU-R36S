@@ -6,6 +6,7 @@
 //                                       if the active car's folder is gone, switches back to None
 //   tunemanager --use "<car>" | none    switch without the window
 //   tunemanager --list                  list cars, active one marked
+//   tunemanager --open <rom.bin>        start FastECU with that ROM open (FastECU must be closed)
 //
 // Options:  --files <FastECU-Files folder>   (default: $FASTECU_FILES_ROOT, else ~/FastECU-Files)
 //           --cfg <fastecu.cfg>               (default: newest ~/.config/FastECU/<version>/config/fastecu.cfg)
@@ -30,6 +31,7 @@ int main(int argc, char *argv[])
         else if (a == "--use" && i + 1 < argc) { mode = "use"; use = QString::fromLocal8Bit(argv[++i]); }
         else if (a == "--files-dir") mode = "files-dir";
         else if (a == "--list") mode = "list";
+        else if (a == "--open" && i + 1 < argc) { mode = "open"; use = QString::fromLocal8Bit(argv[++i]); }
     }
     if (files.isEmpty())
         files = qEnvironmentVariableIsSet("FASTECU_FILES_ROOT") ? qEnvironmentVariable("FASTECU_FILES_ROOT")
@@ -62,6 +64,17 @@ int main(int argc, char *argv[])
             printf("%s None (FastECU-Files)\n", active.isEmpty() ? "*" : " ");
             for (const QString &c : core.cars())
                 printf("%s %s\n", c == active ? "*" : " ", qPrintable(c));
+            return 0;
+        }
+        if (mode == "open")
+        {
+            QString how;
+            if (!core.startFastEcu(use, &how, &err))
+            {
+                fprintf(stderr, "tunemanager: %s\n", qPrintable(err));
+                return 1;
+            }
+            printf("FastECU started (%s)\n", qPrintable(how));
             return 0;
         }
         if (mode == "use")

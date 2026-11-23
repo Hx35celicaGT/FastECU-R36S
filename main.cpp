@@ -2,6 +2,8 @@
 #include "mainwindow.h"
 
 #include <QApplication>
+#include <QTimer>      // R36S: open a ROM given on the command line
+#include <QFileInfo>
 
 int main(int argc, char *argv[])
 {
@@ -21,6 +23,7 @@ int main(int argc, char *argv[])
     QCommandLineOption cmdDebug(QStringList() << "d" << "debug",
                                 "Enable console debug output");
     cmdParser.addOption(cmdDebug);
+        cmdParser.addPositionalArgument("rom", "ROM file to open at start (Tune Manager \"Open in FastECU\", \"Open With\")", "[rom]");   // R36S
 
     //Locate debug option before QCommandLineParser to open console properly
     for (int i = 1; i < argc; i++)
@@ -67,6 +70,17 @@ int main(int argc, char *argv[])
         w.move(screenGeometry.center() - w.rect().center());
 
         w.show();
+
+
+        // R36S: open a ROM given on the command line, once (not again after a restart)
+        static bool r36sRomOpened = false;
+        const QStringList r36sRoms = cmdParser.positionalArguments();
+        if (!r36sRomOpened && !r36sRoms.isEmpty())
+        {
+            r36sRomOpened = true;
+            const QString rom = QFileInfo(r36sRoms.first()).absoluteFilePath();
+            QTimer::singleShot(0, &w, [&w, rom]() { w.r36s_open_rom_at_start(rom); });
+        }
 
         return_code = a.exec();
     } while (return_code == RESTART_CODE);

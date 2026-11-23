@@ -10,6 +10,21 @@
 #include <QRegularExpression>
 #include <QTextStream>
 #include <QCoreApplication>
+#include <QProcess>
+#include <QProcessEnvironment>
+
+// QDomDocument::setContent(dev, &msg) is deprecated from Qt 6.5 (ParseResult instead)
+static bool tmParse(QDomDocument &doc, QIODevice *dev, QString *msg)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    QDomDocument::ParseResult r = doc.setContent(dev);
+    if (!r && msg)
+        *msg = r.errorMessage;
+    return bool(r);
+#else
+    return doc.setContent(dev, msg);
+#endif
+}
 
 // ---------------------------------------------------------------- setup
 
@@ -114,6 +129,10 @@ bool TmCore::loadCar(const QString &name, TmCar &c) const
     c.defSource = s.value("Definitions/source", "shared").toString();
     c.romraiderFiles = s.value("Definitions/romraider_files").toStringList();
     c.loggerFile = s.value("Logger/file").toString();
+    c.loggerName = s.value("Logger/name").toString();
+    c.loggerSource = s.value("Logger/source").toString();
+    if (c.loggerSource.isEmpty())
+        c.loggerSource = c.loggerFile.isEmpty() ? "default" : "file";   // older car.ini
     return true;
 }
 
@@ -129,7 +148,12 @@ bool TmCore::saveCar(const TmCar &c, QString *err) const
     s.setValue("Definitions/format", c.defFormat);
     s.setValue("Definitions/source", c.defSource);
     s.setValue("Definitions/romraider_files", c.romraiderFiles);
-    s.setValue("Logger/file", c.loggerFile);
+    s.setValue("Logger/source", c.loggerSource);
+    s.setValue("Logger/name", c.loggerName);
+    if (c.loggerSource == "file")
+        s.setValue("Logger/file", c.loggerFile);
+    else
+        s.remove("Logger/file");
     s.sync();
     if (s.status() != QSettings::NoError)
     {
@@ -211,6 +235,17 @@ QStringList TmCore::romraiderPaths(const TmCar &c) const
         if (QFileInfo::exists(d.filePath(f)))
             out << d.absoluteFilePath(f);
     return out;
+}
+
+QString TmCore::loggerPath(const TmCar &c) const
+{
+    if (c.loggerSource == "shared" && !c.loggerName.isEmpty())
+        return sharedLoggerDir() + "/" + c.loggerName;
+    if (c.loggerSource == "own" && !c.loggerName.isEmpty())
+        return ownLoggerDir(c.name) + "/" + c.loggerName;
+    if (c.loggerSource == "file")
+        return loggerAbs(c.loggerFile);
+    return QString();
 }
 
 QString TmCore::loggerAbs(const QString &stored) const
@@ -365,7 +400,7 @@ bool TmCore::readCfg(QMap<QString, QStringList> &out, QString *err) const
     QFile f(m_cfg);
     QDomDocument doc;
     QString msg;
-    if (!f.open(QFile::ReadOnly) || !doc.setContent(&f, &msg))
+    if (!f.open(QFile::ReadOnly) || !tmParse(doc, &f, &msg))
     {
         if (err) *err = "Could not read " + m_cfg + (msg.isEmpty() ? QString() : "\n" + msg);
         return false;
@@ -395,7 +430,7 @@ bool TmCore::writeCfg(const QMap<QString, QStringList> &values, QString *err) co
     QFile f(m_cfg);
     QDomDocument doc;
     QString msg;
-    if (!f.open(QFile::ReadOnly) || !doc.setContent(&f, &msg))
+    if (!f.open(QFile::ReadOnly) || !tmParse(doc, &f, &msg))
     {
         if (err) *err = "Could not read " + m_cfg + (msg.isEmpty() ? QString() : "\n" + msg);
         return false;
@@ -471,7 +506,7 @@ QMap<QString, QStringList> TmCore::carValues(const TmCar &c) const
     v["ecuflash_definition_files_directory"] = QStringList(ecuflashDir(c) + "/");
     v["romraider_definition_files"] = rr ? romraiderPaths(c) : QStringList();
 
-    QString logger = loggerAbs(c.loggerFile);
+    QString logger = loggerPath(c);
     if (logger.isEmpty())   // Default = the logger file "None" uses
     {
         QSettings s(iniFile(), QSettings::IniFormat);
@@ -508,6 +543,73 @@ bool TmCore::fastEcuRunning() const
     }
 #endif
     return false;
+}
+
+// The FastECU program in a build folder next to Tune Manager (PC: ~/FastECU-pc/build-pc/FastECU)
+static QString tmDevFastEcu()
+{
+    QDir repo(QCoreApplication::applicationDirPath() + "/../..");
+    for (const QString &d : repo.entryList(QStringList() << "build*", QDir::Dirs | QDir::NoDotAndDotDot))
+    {
+        QFileInfo fi(repo.absoluteFilePath(d + "/FastECU"));
+        if (fi.isExecutable())
+            return fi.absoluteFilePath();
+    }
+    return QString();
+}
+
+QString TmCore::fastEcuStartDescription() const
+{
+    QSettings s(iniFile(), QSettings::IniFormat);
+    QString custom = s.value("General/fastecu_start").toString();
+    if (!custom.isEmpty())
+        return custom;
+    QString script = QDir::homePath() + "/run-fastecu-native.sh";
+    if (QFileInfo::exists(script))
+        return script;
+    QString dev = tmDevFastEcu();
+    return dev.isEmpty() ? QString() : dev;
+}
+
+bool TmCore::startFastEcu(const QString &rom, QString *how, QString *err)
+{
+    if (fastEcuRunning())
+    {
+        if (err) *err = "FastECU is already open.\nOpen the ROM there (File > Open), or close FastECU and try again.";
+        return false;
+    }
+    QStringList args;
+    if (!rom.isEmpty())
+        args << QFileInfo(rom).absoluteFilePath();
+
+    const QString start = fastEcuStartDescription();
+    if (how) *how = start;
+    if (start.isEmpty())
+    {
+        if (err) *err = "Don't know how to start FastECU here.\nSet it in " + iniFile() +
+                        " under [General]:  fastecu_start=/path/to/your/start-script.sh";
+        return false;
+    }
+    bool ok;
+    if (start.endsWith(".sh"))
+        ok = QProcess::startDetached("/bin/bash", QStringList() << start << args, QDir::homePath());
+    else
+    {
+        // The program itself: start it in its own folder (FastECU's "dev path" settings) with
+        // FASTECU_FILES for the active car, like the start script does
+        QString note;
+        QProcess p;
+        p.setProgram(start);
+        p.setArguments(args);
+        p.setWorkingDirectory(QFileInfo(start).absolutePath());
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("FASTECU_FILES", const_cast<TmCore *>(this)->filesDirForLaunch(&note));
+        p.setProcessEnvironment(env);
+        ok = p.startDetached();
+    }
+    if (!ok && err)
+        *err = "Could not start FastECU (" + start + ").";
+    return ok;
 }
 
 bool TmCore::use(const QString &car, QString *err)
@@ -559,6 +661,8 @@ bool TmCore::use(const QString &car, QString *err)
         }
         for (const char *sub : { "roms", "datalogs", "log_setups" })
             QDir().mkpath(carDir(car) + "/" + sub);
+        if (c.loggerSource == "own")
+            QDir().mkpath(ownLoggerDir(car));
         if (c.defSource == "own")
         {
             QDir().mkpath(carDir(car) + "/definitions/ECUFlash");

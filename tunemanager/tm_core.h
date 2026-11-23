@@ -31,7 +31,9 @@ struct TmCar
     QString defFormat = "ecuflash";  // ecuflash | romraider
     QString defSource = "shared";    // shared = FastECU-Files/definitions | own = the car's definitions/
     QStringList romraiderFiles;      // RomRaider: file names picked (in the shared or own Romraider folder)
-    QString loggerFile;          // "" = Default (the logger file "None" uses)
+    QString loggerSource = "default"; // default (None's logger) | shared | own | file (older car.ini: loggerFile)
+    QString loggerName;          // shared/own: file name inside the Logger folder (may include a subfolder)
+    QString loggerFile;          // older car.ini only: full path or @FILES/...
 };
 
 class TmCore
@@ -62,6 +64,11 @@ public:
     QStringList romraiderPaths(const TmCar &c) const;   // full paths of the picked files that exist
 
     bool fastEcuRunning() const;
+    // Start FastECU, optionally with a ROM to open. How: tunemanager.ini [General] fastecu_start
+    // (a script or program), else ~/run-fastecu-native.sh, else the FastECU in a build folder next to
+    // Tune Manager (started in its folder, FASTECU_FILES set). *how = what was used.
+    bool startFastEcu(const QString &rom, QString *how, QString *err);
+    QString fastEcuStartDescription() const;
     bool use(const QString &car, QString *err);    // switch FastECU to a car ("" = None)
 
     // For the FastECU launchers: checks the active car still exists (else switches back to
@@ -72,6 +79,9 @@ public:
     bool readCfg(QMap<QString, QStringList> &out, QString *err) const;
     static QStringList switchKeys();
 
+    QString sharedLoggerDir() const { return m_root + "/definitions/Romraider/Logger"; }
+    QString ownLoggerDir(const QString &car) const { return carDir(car) + "/definitions/Romraider/Logger"; }
+    QString loggerPath(const TmCar &c) const;          // full path of the car's logger ("" = Default)
     QString loggerAbs(const QString &stored) const;   // car.ini value -> full path ("" stays "")
     QString loggerStored(const QString &abs) const;   // full path -> car.ini value (relative if inside FastECU-Files)
     static QString safeName(const QString &name);

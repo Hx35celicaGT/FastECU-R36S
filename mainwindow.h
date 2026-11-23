@@ -117,6 +117,7 @@ class MainWindow : public QMainWindow
 public:
     MainWindow(QString peerAddress = "", QString peerPassword = "", QWidget *parent = nullptr);
     ~MainWindow();
+    void r36s_open_rom_at_start(const QString &filename);   // R36S: ROM given on the command line
 
     void delay(int n);
     void r36s_safe_quit();   // R36S: Logging off, CSV closed, disconnect, then quit (File > Quit on desktops 2-3)    

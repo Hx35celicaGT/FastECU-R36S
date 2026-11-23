@@ -87,6 +87,14 @@ TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
     tabs->addTab(makeFileTab(tunesList, "roms", "*.bin *.BIN *.hex *.HEX"), "Tunes");
     tabs->addTab(makeFileTab(logsList, "datalogs", "*.csv *.CSV"), "Logs");
     mid->addWidget(tabs, 2);
+
+    // Lists update by themselves when FastECU saves a tune / writes a log
+    watcher = new QFileSystemWatcher(this);
+    refreshTimer = new QTimer(this);
+    refreshTimer->setSingleShot(true);
+    refreshTimer->setInterval(500);
+    connect(watcher, &QFileSystemWatcher::directoryChanged, refreshTimer, QOverload<>::of(&QTimer::start));
+    connect(refreshTimer, &QTimer::timeout, this, [this]() { refreshFileLists(); });
     lay->addLayout(mid, 1);
 
     QHBoxLayout *btns = new QHBoxLayout;
@@ -158,11 +166,14 @@ void TmWindow::showDetails()
         tabs->setCurrentIndex(0);
     else
     {
-        fillFiles(tunesList, "roms", "*.bin *.BIN *.hex *.HEX");
-        fillFiles(logsList, "datalogs", "*.csv *.CSV");
-        tabs->setTabText(1, QString("Tunes (%1)").arg(tunesList->topLevelItemCount()));
-        tabs->setTabText(2, QString("Logs (%1)").arg(logsList->topLevelItemCount()));
+        refreshFileLists();
     }
+    if (!watcher->directories().isEmpty())
+        watcher->removePaths(watcher->directories());
+    if (!car.isEmpty())
+        for (const char *sub : { "roms", "datalogs" })
+            if (QDir(core->carDir(car) + "/" + sub).exists())
+                watcher->addPath(core->carDir(car) + "/" + sub);
 
     QString h;
     if (car.isEmpty())
@@ -179,7 +190,9 @@ void TmWindow::showDetails()
             h += "Definitions: " + cfg.value("primary_definition_base").value(0).toHtmlEscaped() + "<br>";
             h += "Logger: " + cfg.value("logger_definition_file").value(0).toHtmlEscaped() + "<br>";
         }
-        h += "<br><small>Settings file: " + core->cfgFile().toHtmlEscaped() + "</small>";
+        h += "<br><small>Settings file: " + core->cfgFile().toHtmlEscaped() + "<br>FastECU start: "
+           + (core->fastEcuStartDescription().isEmpty() ? QString("(not found)") : core->fastEcuStartDescription().toHtmlEscaped())
+           + "</small>";
         details->setText(h);
         return;
     }
@@ -228,8 +241,14 @@ void TmWindow::showDetails()
     h += "Flash: " + c.flashTransport.toHtmlEscaped() + "&nbsp;&nbsp;&nbsp; Log: " + c.logTransport.toHtmlEscaped()
          + " / " + c.logProtocol.toHtmlEscaped() + "<br><br>";
     h += "Definitions: " + defs;
-    h += "<br>Logger: " + (c.loggerFile.isEmpty() ? QString("Default (same as None)")
-                                                   : core->loggerAbs(c.loggerFile).toHtmlEscaped()) + "<br><br>";
+    QString lg;
+    if (c.loggerSource == "default") lg = "Default (same as None)";
+    else if (c.loggerSource == "shared") lg = c.loggerName.toHtmlEscaped() + " (Romraider/Logger)";
+    else if (c.loggerSource == "own") lg = c.loggerName.toHtmlEscaped() + " (this car's own copy)";
+    else lg = core->loggerAbs(c.loggerFile).toHtmlEscaped();
+    if (c.loggerSource != "default" && !QFileInfo::exists(core->loggerPath(c)))
+        lg += " <font color='red'>(file not found)</font>";
+    h += "<br>Logger: " + lg + "<br><br>";
     h += QString("ROMs: %1&nbsp;&nbsp;&nbsp; Logs: %2").arg(roms).arg(logs) + "<br>";
     h += "<small>" + dir.toHtmlEscaped() + "</small>";
     details->setText(h);
@@ -300,6 +319,28 @@ void TmWindow::openFolder()
 
 // ---------------------------------------------------------------- Tunes / Logs tabs
 
+// Refill both lists, keeping what was selected
+void TmWindow::refreshFileLists()
+{
+    if (selectedCar().isEmpty())
+        return;
+    for (QTreeWidget *list : { tunesList, logsList })
+    {
+        QStringList sel;
+        for (QTreeWidgetItem *it : list->selectedItems())
+            sel << it->text(0);
+        if (list == tunesList)
+            fillFiles(list, "roms", "*.bin *.BIN *.hex *.HEX");
+        else
+            fillFiles(list, "datalogs", "*.csv *.CSV");
+        for (int i = 0; i < list->topLevelItemCount(); i++)
+            if (sel.contains(list->topLevelItem(i)->text(0)))
+                list->topLevelItem(i)->setSelected(true);
+    }
+    tabs->setTabText(1, QString("Tunes (%1)").arg(tunesList->topLevelItemCount()));
+    tabs->setTabText(2, QString("Logs (%1)").arg(logsList->topLevelItemCount()));
+}
+
 QWidget *TmWindow::makeFileTab(QTreeWidget *&list, const QString &sub, const QString &filter)
 {
     QWidget *w = new QWidget;
@@ -322,8 +363,16 @@ QWidget *TmWindow::makeFileTab(QTreeWidget *&list, const QString &sub, const QSt
     b->addWidget(del);
     b->addStretch();
     b->addWidget(open);
-    l->addLayout(b);
     QTreeWidget *lst = list;
+    if (sub == "roms")
+    {
+        QPushButton *openEcu = new QPushButton("Open in FastECU");
+        openEcu->setToolTip("Start FastECU with this ROM open (double-click does the same)");
+        b->addWidget(openEcu);
+        connect(openEcu, &QPushButton::clicked, this, [=]() { openInFastEcu(lst); });
+        connect(lst, &QTreeWidget::itemDoubleClicked, this, [=]() { openInFastEcu(lst); });
+    }
+    l->addLayout(b);
     connect(add, &QPushButton::clicked, this, [=]() { addFiles(lst, sub, filter); });
     connect(del, &QPushButton::clicked, this, [=]() { deleteFiles(lst, sub, filter); });
     connect(open, &QPushButton::clicked, this, [=]() {
@@ -391,6 +440,44 @@ void TmWindow::deleteFiles(QTreeWidget *list, const QString &sub, const QString 
         QMessageBox::warning(this, "Tune Manager", problems.join("\n"));
     showDetails();
     Q_UNUSED(sub); Q_UNUSED(filter);
+}
+
+// Start FastECU with the selected ROM. FastECU must be set to this car (its definitions,
+// protocol, logging setup), so switch first if another car / None is active.
+void TmWindow::openInFastEcu(QTreeWidget *list)
+{
+    const QList<QTreeWidgetItem *> sel = list->selectedItems();
+    if (sel.isEmpty())
+    {
+        QMessageBox::information(this, "Open in FastECU", "Pick a tune in the list first.");
+        return;
+    }
+    const QString rom = sel.first()->data(0, Qt::UserRole).toString();
+    const QString car = selectedCar();
+    QString err, how;
+    if (core->fastEcuRunning())
+    {
+        QMessageBox::information(this, "Open in FastECU",
+            "FastECU is already open.\nOpen the ROM there (File > Open), or close FastECU and try again.");
+        return;
+    }
+    if (car != core->activeCar())
+    {
+        const QString active = core->activeCar().isEmpty() ? QString(NONE_TEXT) : core->activeCar();
+        if (QMessageBox::question(this, "Open in FastECU",
+                "FastECU is set to " + active + ".\nSwitch to " + car + " and open " + sel.first()->text(0) + "?",
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) != QMessageBox::Yes)
+            return;
+        if (!core->use(car, &err))
+        {
+            QMessageBox::warning(this, "Open in FastECU", err);
+            return;
+        }
+        refresh(car);
+        tabs->setCurrentIndex(1);
+    }
+    if (!core->startFastEcu(rom, &how, &err))
+        QMessageBox::warning(this, "Open in FastECU", err);
 }
 
 // ================================================================= picture crop
@@ -624,26 +711,92 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
     });
     rebuildDefList();
 
-    // Logger
-    QGroupBox *logGroup = new QGroupBox("Logger definition (FastECU reads it where it is)");
-    QHBoxLayout *ll = new QHBoxLayout(logGroup);
+    // Logger (one file): Default = None's, or pick from FastECU-Files/definitions/Romraider/Logger,
+    // or this car's own copy
+    QGroupBox *logGroup = new QGroupBox("Logger definition");
+    QVBoxLayout *ll = new QVBoxLayout(logGroup);
+    QHBoxLayout *lr = new QHBoxLayout;
     loggerDefault = new QRadioButton("Default (same as None)");
-    loggerFile = new QRadioButton("This file:");
-    loggerEdit = new QLineEdit(core->loggerAbs(car.loggerFile));
-    QPushButton *logBrowse = new QPushButton("Browse...");
-    (car.loggerFile.isEmpty() ? loggerDefault : loggerFile)->setChecked(true);
-    ll->addWidget(loggerDefault);
-    ll->addWidget(loggerFile);
-    ll->addWidget(loggerEdit, 1);
-    ll->addWidget(logBrowse);
+    loggerFromList = new QRadioButton("Pick from list");
+    loggerOwnCheck = new QCheckBox("Use this car's own copy instead (advanced)");
+    lr->addWidget(loggerDefault);
+    lr->addWidget(loggerFromList);
+    lr->addSpacing(20);
+    lr->addWidget(loggerOwnCheck);
+    lr->addStretch();
+    ll->addLayout(lr);
+    loggerInfo = new QLabel;
+    loggerInfo->setWordWrap(true);
+    ll->addWidget(loggerInfo);
+    loggerList = new QListWidget;
+    loggerList->setMinimumHeight(70);
+    ll->addWidget(loggerList);
+    QHBoxLayout *lb = new QHBoxLayout;
+    loggerAddBtn = new QPushButton("Add files...");
+    loggerRemBtn = new QPushButton("Remove");
+    lb->addStretch();
+    lb->addWidget(loggerAddBtn);
+    lb->addWidget(loggerRemBtn);
+    ll->addLayout(lb);
     lay->addWidget(logGroup);
-    connect(logBrowse, &QPushButton::clicked, this, [this]() {
-        QString start = loggerEdit->text().isEmpty() ? core->filesRoot() + "/definitions" : QFileInfo(loggerEdit->text()).absolutePath();
-        QString f = QFileDialog::getOpenFileName(this, "Logger definition",
-            loggerEdit->text().isEmpty() && QDir(core->filesRoot() + "/definitions/Romraider/Logger").exists()
-                ? core->filesRoot() + "/definitions/Romraider/Logger" : start, "Logger definition (*.xml)");
-        if (!f.isEmpty()) { loggerEdit->setText(f); loggerFile->setChecked(true); }
+
+    // Older car.ini (a full path): show it as shared / own when it is in one of those folders
+    if (car.loggerSource == "file")
+    {
+        const QString path = core->loggerAbs(car.loggerFile);
+        if (path.startsWith(core->sharedLoggerDir() + "/"))
+        {
+            car.loggerSource = "shared";
+            car.loggerName = path.mid(core->sharedLoggerDir().length() + 1);
+        }
+        else if (!isNew && path.startsWith(core->ownLoggerDir(carName) + "/"))
+        {
+            car.loggerSource = "own";
+            car.loggerName = path.mid(core->ownLoggerDir(carName).length() + 1);
+        }
+        else
+        {
+            car.loggerSource = "shared";
+            car.loggerName = QFileInfo(path).fileName();
+        }
+    }
+    loggerChosen = car.loggerName;
+    (car.loggerSource == "default" ? loggerDefault : loggerFromList)->setChecked(true);
+    loggerOwnCheck->setChecked(car.loggerSource == "own");
+    connect(loggerDefault, &QRadioButton::toggled, this, [this]() { rebuildLoggerList(); });
+    connect(loggerOwnCheck, &QCheckBox::toggled, this, [this](bool on) {
+        if (on) loggerFromList->setChecked(true);
+        rebuildLoggerList();
     });
+    connect(loggerList, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *it) {
+        if (it && (it->flags() & Qt::ItemIsSelectable))
+            loggerChosen = it->data(Qt::UserRole).toString();
+    });
+    connect(loggerAddBtn, &QPushButton::clicked, this, [this]() {
+        QStringList files = QFileDialog::getOpenFileNames(this, "Add logger definitions", core->sharedLoggerDir(),
+                                                          "Logger definition (*.xml *.XML)");
+        for (const QString &f : files)
+            if (!pendingLoggers.contains(f))
+                pendingLoggers << f;
+        if (!files.isEmpty())
+            loggerChosen = QFileInfo(files.last()).fileName();
+        rebuildLoggerList();
+    });
+    connect(loggerRemBtn, &QPushButton::clicked, this, [this]() {
+        QListWidgetItem *it = loggerList->currentItem();
+        if (!it || !(it->flags() & Qt::ItemIsSelectable))
+            return;
+        const QString n = it->data(Qt::UserRole).toString();
+        if (it->data(Qt::UserRole + 1).toString() == "existing")
+            removeLoggers << core->ownLoggerDir(name) + "/" + n;
+        for (int i = pendingLoggers.size() - 1; i >= 0; i--)
+            if (QFileInfo(pendingLoggers.at(i)).fileName() == n)
+                pendingLoggers.removeAt(i);
+        if (loggerChosen == n)
+            loggerChosen.clear();
+        rebuildLoggerList();
+    });
+    rebuildLoggerList();
 
     // ROMs + picture
     QHBoxLayout *bottom = new QHBoxLayout;
@@ -774,6 +927,62 @@ void TmCarDialog::rebuildDefList()
     }
 }
 
+void TmCarDialog::rebuildLoggerList()
+{
+    const bool def = loggerDefault->isChecked();
+    const bool own = loggerOwnCheck->isChecked() && !def;
+    const QString dir = own ? core->ownLoggerDir(name) : core->sharedLoggerDir();
+
+    loggerList->setVisible(!def);
+    loggerAddBtn->setVisible(own);
+    loggerRemBtn->setVisible(own);
+    if (def)
+        loggerInfo->setText("Uses the logger definition None uses (FastECU Settings > RomRaider Logger File).");
+    else if (own)
+        loggerInfo->setText("This car's own logger files (in its definitions/Romraider/Logger). Add files copies them in; pick the one to use:");
+    else
+        loggerInfo->setText("Pick the logger definition from " + dir + ":");
+
+    QSignalBlocker block(loggerList);
+    loggerList->clear();
+    if (def)
+        return;
+    QStringList names;
+    if (!(isNew && own))
+    {
+        QDirIterator di(dir, QStringList() << "*.xml" << "*.XML", QDir::Files, QDirIterator::Subdirectories);
+        while (di.hasNext())
+        {
+            QString f = QDir(dir).relativeFilePath(di.next());
+            if (!removeLoggers.contains(dir + "/" + f))
+                names << f;
+        }
+    }
+    QStringList pendingNames;
+    if (own)
+        for (const QString &p : pendingLoggers)
+            if (!names.contains(QFileInfo(p).fileName()))
+            {
+                names << QFileInfo(p).fileName();
+                pendingNames << QFileInfo(p).fileName();
+            }
+    std::sort(names.begin(), names.end(), [](const QString &a, const QString &b) {
+        return a.compare(b, Qt::CaseInsensitive) < 0; });
+    for (const QString &n : names)
+    {
+        QListWidgetItem *it = new QListWidgetItem(n + (pendingNames.contains(n) ? "   (new)" : ""), loggerList);
+        it->setData(Qt::UserRole, n);
+        it->setData(Qt::UserRole + 1, pendingNames.contains(n) ? "pending" : "existing");
+        if (n == loggerChosen)
+            loggerList->setCurrentItem(it);
+    }
+    if (names.isEmpty())
+    {
+        QListWidgetItem *it = new QListWidgetItem(own ? "(no files yet - Add files...)" : "(no .xml files in " + dir + ")", loggerList);
+        it->setFlags(Qt::NoItemFlags);
+    }
+}
+
 void TmCarDialog::addDefinitions()
 {
     const bool rr = romraiderRadio->isChecked();
@@ -858,9 +1067,9 @@ void TmCarDialog::accept()
                                   QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
             return;
     }
-    if (loggerFile->isChecked() && !QFileInfo::exists(loggerEdit->text()))
+    if (loggerFromList->isChecked() && loggerChosen.isEmpty())
     {
-        QMessageBox::warning(this, "Logger definition", "That logger file doesn't exist:\n" + loggerEdit->text());
+        QMessageBox::warning(this, "Logger definition", "Pick a logger definition in the list, or choose Default.");
         return;
     }
     const bool rr = romraiderRadio->isChecked();
@@ -880,7 +1089,13 @@ void TmCarDialog::accept()
     c.defFormat = rr ? "romraider" : "ecuflash";
     c.defSource = ownCopyCheck->isChecked() ? "own" : "shared";
     c.romraiderFiles = rr ? rrChecked : QStringList();
-    c.loggerFile = loggerFile->isChecked() ? core->loggerStored(loggerEdit->text()) : QString();
+    if (loggerDefault->isChecked())
+        c.loggerSource = "default";
+    else
+    {
+        c.loggerSource = loggerOwnCheck->isChecked() ? "own" : "shared";
+        c.loggerName = loggerChosen;
+    }
 
     if (isNew ? !core->createCar(c, &err) : !core->saveCar(c, &err))
     {
@@ -906,6 +1121,21 @@ void TmCarDialog::accept()
         QDir().mkpath(QFileInfo(dest).absolutePath());
         if (!QFile::copy(pd.second, dest))
             problems << "Could not copy " + pd.second;
+    }
+    for (const QString &f : removeLoggers)
+        if (!tmRecycle(core->filesRoot(), f))
+            problems << "Could not remove " + f;
+    if (!pendingLoggers.isEmpty())
+    {
+        QDir().mkpath(core->ownLoggerDir(name));
+        for (const QString &src : pendingLoggers)
+        {
+            QString dest = core->ownLoggerDir(name) + "/" + QFileInfo(src).fileName();
+            if (QFileInfo::exists(dest))
+                tmRecycle(core->filesRoot(), dest);
+            if (!QFile::copy(src, dest))
+                problems << "Could not copy " + src;
+        }
     }
     for (int i = 0; i < romList->count(); i++)
         if (tmCopyIn(romList->item(i)->data(Qt::UserRole).toString(), dir + "/roms").isEmpty())

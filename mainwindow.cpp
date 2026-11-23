@@ -1742,7 +1742,17 @@ bool MainWindow::open_calibration_file(QString filename)
     }
     return 0;
 }
-
+// R36S: open a ROM given on the command line (Tune Manager "Open in FastECU", "Open With")
+void MainWindow::r36s_open_rom_at_start(const QString &filename)
+{
+    if (!QFileInfo::exists(filename))
+    {
+        QMessageBox::warning(this, "Open ROM", "File not found:\n" + filename);
+        return;
+    }
+    emit LOG_D("Open ROM from command line: " + filename, true, true);
+    open_calibration_file(filename);
+}
 void MainWindow::save_calibration_file()
 {
     if (ecuCalDefIndex == 0){
