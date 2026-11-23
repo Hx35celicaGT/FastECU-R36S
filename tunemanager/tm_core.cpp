@@ -9,6 +9,7 @@
 #include <QDomDocument>
 #include <QRegularExpression>
 #include <QTextStream>
+#include <QCoreApplication>
 
 // ---------------------------------------------------------------- setup
 
@@ -23,20 +24,42 @@ bool TmCore::init(const QString &filesRoot, const QString &cfgFile, QString *err
     QDir().mkpath(tmDir());
 
     m_cfg = cfgFile;
+    if (m_cfg.isEmpty() && qEnvironmentVariableIsSet("FASTECU_CFG"))
+        m_cfg = qEnvironmentVariable("FASTECU_CFG");
     if (m_cfg.isEmpty())
     {
-        // FastECU keeps one config folder per version: ~/.config/FastECU/<version>/config/fastecu.cfg
-        // (on the R36S, HOME is the port's userdata folder). Use the newest one.
-        QDir base(QDir::homePath() + "/.config/FastECU");
-        QDateTime newest;
-        for (const QString &v : base.entryList(QDir::Dirs | QDir::NoDotAndDotDot))
-        {
-            QFileInfo fi(base.filePath(v + "/config/fastecu.cfg"));
-            if (fi.exists() && (!newest.isValid() || fi.lastModified() > newest))
+        // 1) A FastECU build next to Tune Manager (PC: ~/FastECU-pc/build-pc). FastECU started from
+        //    a folder with "build" in its path keeps its settings there: <build>/config/fastecu.cfg
+        //    (file_actions.cpp set_base_dirs, "dev path").
+        // 2) Otherwise FastECU's normal place: ~/.config/FastECU/<version>/config/fastecu.cfg
+        //    (on the R36S HOME is the port's userdata folder).
+        // Newest one wins within each group.
+        auto newest = [](const QStringList &files) {
+            QString best;
+            QDateTime t;
+            for (const QString &f : files)
             {
-                newest = fi.lastModified();
-                m_cfg = fi.absoluteFilePath();
+                QFileInfo fi(f);
+                if (fi.exists() && (!t.isValid() || fi.lastModified() > t))
+                {
+                    t = fi.lastModified();
+                    best = fi.absoluteFilePath();
+                }
             }
+            return best;
+        };
+        QStringList dev;
+        QDir repo(QCoreApplication::applicationDirPath() + "/../..");   // tunemanager/build/ -> repo
+        for (const QString &d : repo.entryList(QStringList() << "build*", QDir::Dirs | QDir::NoDotAndDotDot))
+            dev << repo.absoluteFilePath(d + "/config/fastecu.cfg");
+        m_cfg = newest(dev);
+        if (m_cfg.isEmpty())
+        {
+            QStringList normal;
+            QDir base(QDir::homePath() + "/.config/FastECU");
+            for (const QString &v : base.entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+                normal << base.filePath(v + "/config/fastecu.cfg");
+            m_cfg = newest(normal);
         }
     }
     if (m_cfg.isEmpty() || !QFileInfo::exists(m_cfg))
