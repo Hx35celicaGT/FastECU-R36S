@@ -37,6 +37,9 @@
 #include <QSaveFile>
 #include <QFontDatabase>
 #include <QKeyEvent>
+#include <QAbstractButton>
+#include <QAbstractItemView>
+#include <QFrame>
 #include <QDirIterator>
 #include <algorithm>
 #include <QSlider>
@@ -44,8 +47,110 @@
 #include <QMouseEvent>
 #include <QWheelEvent>
 #include <QKeyEvent>
+#include <QAbstractButton>
+#include <QAbstractItemView>
+#include <QFrame>
 
 static const char *NONE_TEXT = "None - use FastECU-Files";
+
+// R36S mode (set by TmWindow::setR36s): dialogs full screen, D-pad friendly
+static bool g_tmR36s = false;
+
+// Y (Enter) presses the focused button / ticks the focused box, and never closes a dialog by
+// itself (only OK does). B (Esc) still cancels.
+class TmR36sKeys : public QObject
+{
+public:
+    using QObject::QObject;
+protected:
+    bool eventFilter(QObject *obj, QEvent *ev) override
+    {
+        if (ev->type() != QEvent::KeyPress)
+            return false;
+        int k = static_cast<QKeyEvent *>(ev)->key();
+        if (k != Qt::Key_Return && k != Qt::Key_Enter)
+            return false;
+        if (QAbstractButton *b = qobject_cast<QAbstractButton *>(obj))
+        {
+            b->click();
+            return true;
+        }
+        if (qobject_cast<QComboBox *>(obj) || qobject_cast<QAbstractItemView *>(obj))
+            return false;                     // lists / drop-downs handle Enter themselves
+        return true;                          // line edits, the dialog itself: ignore
+    }
+};
+
+static void tmR36sDialog(QDialog *d)
+{
+    if (!g_tmR36s)
+        return;
+    TmR36sKeys *keys = new TmR36sKeys(d);
+    d->installEventFilter(keys);
+    for (QWidget *w : d->findChildren<QWidget *>())
+        w->installEventFilter(keys);
+    for (QPushButton *b : d->findChildren<QPushButton *>())
+    {
+        b->setAutoDefault(false);
+        b->setDefault(false);
+    }
+    d->setWindowState(Qt::WindowFullScreen);
+}
+
+// File pickers: on the R36S a full-screen Qt file window (D-pad: R1 moves between parts,
+// arrows + Y pick, B cancels); on the PC the normal one.
+static QStringList tmPickFiles(QWidget *parent, const QString &title, const QString &dir,
+                               const QString &filter, bool many)
+{
+    if (!g_tmR36s)
+    {
+        if (many)
+            return QFileDialog::getOpenFileNames(parent, title, dir, filter);
+        QString f = QFileDialog::getOpenFileName(parent, title, dir, filter);
+        return f.isEmpty() ? QStringList() : QStringList(f);
+    }
+    QFileDialog dlg(parent, title, dir, filter);
+    dlg.setOption(QFileDialog::DontUseNativeDialog);
+    dlg.setFileMode(many ? QFileDialog::ExistingFiles : QFileDialog::ExistingFile);
+    dlg.setWindowState(Qt::WindowFullScreen);
+    if (dlg.exec() != QDialog::Accepted)
+        return QStringList();
+    return dlg.selectedFiles();
+}
+
+// One line of text with the on-screen keyboard (or the PC keyboard). false = cancelled.
+static bool tmKeyboardText(QWidget *parent, const QString &title, const QString &label, QString &text)
+{
+    QDialog dlg(parent);
+    dlg.setWindowTitle(title);
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    lay->addWidget(new QLabel(label));
+    QLineEdit *edit = new QLineEdit(text);
+    lay->addWidget(edit);
+    TmKeyboard *kb = new TmKeyboard;
+    lay->addWidget(kb);
+    QLabel *hint = new QLabel("D-pad moves, Y presses a key, Done = OK, B = cancel. A PC keyboard types too.");
+    hint->setWordWrap(true);
+    lay->addWidget(hint);
+    kb->onKey = [&](const QString &k) {
+        if (k == "Done" || k == "Enter") { dlg.accept(); return; }
+        QString t = edit->text();
+        if (k == "Del") t.chop(1);
+        else if (k == "Space") t += ' ';
+        else t += k;
+        edit->setText(t);
+    };
+    QObject::connect(edit, &QLineEdit::returnPressed, &dlg, &QDialog::accept);
+    if (g_tmR36s)
+        kb->setFocus();
+    else
+        edit->setFocus();
+    dlg.resize(620, 330);
+    if (dlg.exec() != QDialog::Accepted)
+        return false;
+    text = edit->text();
+    return true;
+}
 
 // Move a file into FastECU-Files/Recycle-Bin/<date>/<same path>, like the transfer scripts do
 static bool tmRecycle(const QString &root, const QString &file)
@@ -428,9 +533,9 @@ void TmWindow::addFiles(QTreeWidget *list, const QString &sub, const QString &fi
     if (car.isEmpty())
         return;
     const bool roms = (sub == "roms");
-    QStringList files = QFileDialog::getOpenFileNames(this, roms ? "Add tunes (ROMs)" : "Add logs",
-                                                      core->filesRoot() + (roms ? "/roms" : "/datalogs"),
-                                                      QString(roms ? "ROM" : "Logs") + " (" + filter + ");;All files (*)");
+    QStringList files = tmPickFiles(this, roms ? "Add tunes (ROMs)" : "Add logs",
+                                    core->filesRoot() + (roms ? "/roms" : "/datalogs"),
+                                    QString(roms ? "ROM" : "Logs") + " (" + filter + ");;All files (*)", true);
     QStringList problems;
     QDir().mkpath(core->carDir(car) + "/" + sub);
     for (const QString &f : files)
@@ -692,7 +797,7 @@ void TmWindow::addNote()
         edit->setText(t);
     };
     connect(edit, &QLineEdit::returnPressed, &dlg, &QDialog::accept);
-    edit->setFocus();
+    if (g_tmR36s) kb->setFocus(); else edit->setFocus();
     dlg.resize(620, 330);
     if (dlg.exec() != QDialog::Accepted || edit->text().trimmed().isEmpty())
         return;
@@ -740,9 +845,8 @@ void TmWindow::setR36s(const QString &openFile)
 {
     r36s = true;
     openRomFile = openFile;
-    newBtn->hide();             // making / editing cars needs typing + file picking: on the PC
-    editBtn->hide();
-    folderBtn->hide();
+    g_tmR36s = true;
+    folderBtn->hide();          // no file manager on the R36S
     QPushButton *quit = new QPushButton("Quit");
     btnRow->addWidget(quit);
     carList->setMinimumWidth(150);
@@ -750,7 +854,7 @@ void TmWindow::setR36s(const QString &openFile)
     connect(quit, &QPushButton::clicked, this, &QWidget::close);
     QShortcut *esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     connect(esc, &QShortcut::activated, this, &QWidget::close);
-    hintLabel->setText("L1/R1 = next part   D-pad = move   Y = choose   B = quit");
+    hintLabel->setText("L1/R1 = next part   D-pad = move   Y = choose   Select = tick   B = quit / cancel");
     for (QPushButton *b : findChildren<QPushButton *>())
         b->setText(b->text().remove("..."));
     // Y (Enter) presses a button, uses a car, opens a tune
@@ -758,9 +862,6 @@ void TmWindow::setR36s(const QString &openFile)
         w->installEventFilter(this);
     carList->installEventFilter(this);
     tunesList->installEventFilter(this);
-    for (QPushButton *b : findChildren<QPushButton *>())
-        if (b->text().startsWith("Open in FastECU") || b->text() == "Delete" || b->text() == "Add")
-            if (b->text() == "Add") b->hide();      // adding tunes / logs from other folders: PC
     for (QPushButton *b : findChildren<QPushButton *>())
         if (b->text() == "Open folder")
             b->hide();                              // no file manager on the R36S
@@ -939,8 +1040,9 @@ public:
     double viewScale = 0.75; // output pixels -> screen pixels (frame shown at 480 x 360)
     QPoint lastMouse;
 
-    explicit TmCropView(const QImage &i, QWidget *parent = nullptr) : QWidget(parent), img(i)
+    explicit TmCropView(const QImage &i, double vs, QWidget *parent = nullptr) : QWidget(parent), img(i)
     {
+        viewScale = vs;
         minScale = qMax(double(OUT_W) / img.width(), double(OUT_H) / img.height());
         scale = minScale;
         centre = QPointF(img.width() / 2.0, img.height() / 2.0);
@@ -1016,7 +1118,7 @@ TmCropDialog::TmCropDialog(const QImage &img, QWidget *parent) : QDialog(parent)
     QLabel *hint = new QLabel("This frame is exactly what is saved (640 x 480, the R36S screen).\n"
                               "Drag or arrow keys = move.   Wheel, + / - or the slider = zoom.");
     lay->addWidget(hint);
-    view = new TmCropView(img);
+    view = new TmCropView(img, g_tmR36s ? 0.55 : 0.75);
     lay->addWidget(view, 0, Qt::AlignHCenter);
     QHBoxLayout *zl = new QHBoxLayout;
     zl->addWidget(new QLabel("Zoom:"));
@@ -1039,6 +1141,11 @@ TmCropDialog::TmCropDialog(const QImage &img, QWidget *parent) : QDialog(parent)
     connect(bb, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
     view->setFocus();
+    if (g_tmR36s)
+    {
+        hint->setText("Exactly what is saved (640 x 480). D-pad = move, L2/R2 = zoom, OK when done.");
+        tmR36sDialog(this);
+    }
 }
 
 QImage TmCropDialog::result() const
@@ -1077,17 +1184,34 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
     }
     rrChecked = car.romraiderFiles;
 
-    QVBoxLayout *lay = new QVBoxLayout(this);
+    QWidget *content = new QWidget;           // in a scroll area on the R36S
+    QVBoxLayout *lay = new QVBoxLayout(content);
     QFormLayout *form = new QFormLayout;
     lay->addLayout(form);
 
     nameEdit = new QLineEdit(carName);
     nameEdit->setPlaceholderText("e.g. WRX MeRpMod");
     nameEdit->setEnabled(isNew);
-    form->addRow("Car name:", nameEdit);
+    if (isNew)
+    {
+        QHBoxLayout *nr = new QHBoxLayout;
+        nr->addWidget(nameEdit, 1);
+        QPushButton *kbName = new QPushButton("Keyboard");
+        nr->addWidget(kbName);
+        connect(kbName, &QPushButton::clicked, this, [this]() {
+            QString t = nameEdit->text();
+            if (tmKeyboardText(this, "Car name", "Car name:", t))
+                nameEdit->setText(t);
+        });
+        form->addRow("Car name:", nr);
+    }
+    else
+        form->addRow("Car name:", nameEdit);
 
     protocolBox = new QComboBox;
     protocolBox->setMaxVisibleItems(25);
+    protocolBox->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    protocolBox->setMinimumContentsLength(30);     // long descriptions don't widen the window
     for (const TmProtocol &p : protocols)
         protocolBox->addItem(p.name + "   -   " + p.description, p.name);
     int pi = protocolBox->findData(car.protocol);
@@ -1217,8 +1341,8 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
             loggerChosen = it->data(Qt::UserRole).toString();
     });
     connect(loggerAddBtn, &QPushButton::clicked, this, [this]() {
-        QStringList files = QFileDialog::getOpenFileNames(this, "Add logger definitions", core->sharedLoggerDir(),
-                                                          "Logger definition (*.xml *.XML)");
+        QStringList files = tmPickFiles(this, "Add logger definitions", core->sharedLoggerDir(),
+                                        "Logger definition (*.xml *.XML)", true);
         for (const QString &f : files)
             if (!pendingLoggers.contains(f))
                 pendingLoggers << f;
@@ -1273,12 +1397,33 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
     lay->addLayout(bottom);
     connect(pickPic, &QPushButton::clicked, this, [this]() { pickPicture(); });
 
+    QVBoxLayout *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(lay->contentsMargins());
+    lay->setContentsMargins(0, 0, 0, 0);
     QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    lay->addWidget(bb);
     connect(bb, &QDialogButtonBox::accepted, this, &TmCarDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
-
-    resize(760, 600);
+    if (g_tmR36s)
+    {
+        // 640 x 480: the whole form scrolls; it follows the field that L1/R1 moves to
+        QScrollArea *sa = new QScrollArea;
+        sa->setWidget(content);
+        sa->setWidgetResizable(true);
+        sa->setFrameShape(QFrame::NoFrame);
+        outer->addWidget(sa, 1);
+        outer->addWidget(bb);
+        connect(qApp, &QApplication::focusChanged, this, [sa, content](QWidget *, QWidget *now) {
+            if (now && content->isAncestorOf(now))
+                sa->ensureWidgetVisible(now, 10, 40);
+        });
+        tmR36sDialog(this);
+    }
+    else
+    {
+        outer->addWidget(content);
+        outer->addWidget(bb);
+        resize(760, 600);
+    }
 }
 
 void TmCarDialog::protocolChanged()
@@ -1431,8 +1576,8 @@ void TmCarDialog::addDefinitions()
 {
     const bool rr = romraiderRadio->isChecked();
     const QString sub = rr ? "Romraider" : "ECUFlash";
-    QStringList files = QFileDialog::getOpenFileNames(this, rr ? "Add RomRaider definitions" : "Add EcuFlash definitions",
-                                                      core->filesRoot() + "/definitions/" + sub, "Definitions (*.xml *.XML)");
+    QStringList files = tmPickFiles(this, rr ? "Add RomRaider definitions" : "Add EcuFlash definitions",
+                                    core->filesRoot() + "/definitions/" + sub, "Definitions (*.xml *.XML)", true);
     for (const QString &f : files)
     {
         pendingDefs << qMakePair(sub, f);
@@ -1460,8 +1605,8 @@ void TmCarDialog::removeDefinition()
 
 void TmCarDialog::addRoms()
 {
-    QStringList files = QFileDialog::getOpenFileNames(this, "Add ROM", core->filesRoot() + "/roms",
-                                                      "ROM (*.bin *.BIN *.hex *.HEX);;All files (*)");
+    QStringList files = tmPickFiles(this, "Add ROM", core->filesRoot() + "/roms",
+                                    "ROM (*.bin *.BIN *.hex *.HEX);;All files (*)", true);
     for (const QString &f : files)
     {
         QListWidgetItem *it = new QListWidgetItem(QFileInfo(f).fileName(), romList);
@@ -1471,15 +1616,15 @@ void TmCarDialog::addRoms()
 
 void TmCarDialog::pickPicture()
 {
-    // Start where a photo from the phone lands: the car's import/ (Tuning Data Transfer),
-    // else the car's folder; a new car has no folder yet -> Pictures.
+    // Start in the car's folder: that is the top of the FASTECU drive (Tuning Data Transfer),
+    // and its import/ is one click away; a new car has no folder yet -> Pictures.
     QString start = QDir::homePath() + "/Pictures";
     if (!isNew)
-        start = QDir(core->carDir(name) + "/import").exists() ? core->carDir(name) + "/import" : core->carDir(name);
+        start = core->carDir(name);
     if (!QDir(start).exists())
         start = QDir::homePath();
-    QString f = QFileDialog::getOpenFileName(this, "Menu picture", start,
-                                             "Pictures (*.jpg *.jpeg *.png *.bmp *.gif *.JPG *.JPEG *.PNG *.BMP *.GIF)");
+    QString f = tmPickFiles(this, "Menu picture", start,
+                            "Pictures (*.jpg *.jpeg *.png *.bmp *.gif *.JPG *.JPEG *.PNG *.BMP *.GIF)", false).value(0);
     if (f.isEmpty())
         return;
     QImage img(f);
