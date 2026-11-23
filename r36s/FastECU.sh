@@ -64,7 +64,7 @@ show_screen() {   # $1 = working | tm-loading | fastecu-starting: FastECU-R36S/w
 }
 # Closing: text screen cleared and kept quiet (no button-press text while the menu starts or the
 # unit powers off), "Working..." stays up until the menu draws.
-trap 'echo "Restoring menu $(date)"; printf "\033c\033[?25l" > "$CON" 2>/dev/null; stty -F "$CON" -echo 2>/dev/null; show_screen working; sync; systemctl start essway.service' EXIT
+trap 'echo "Restoring menu $(date)"; printf "\033c\033[?25l" > "$CON" 2>/dev/null; stty -F "$CON" -echo 2>/dev/null; "$LOADER" --library-path "$APPDIR/lib" "$APPDIR/vtkbd" off "$CON" >/dev/null 2>&1; show_screen working; sync; systemctl start essway.service' EXIT
 systemctl stop sway.service
 sleep 1
  
@@ -73,6 +73,7 @@ CON="/dev/$(cat /sys/class/tty/tty0/active 2>/dev/null)"
 [ -c "$CON" ] || CON=/dev/tty1
 printf '\033c\033[?25l' > "$CON" 2>/dev/null    # clear old text, hide the text cursor
 stty -F "$CON" -echo 2>/dev/null                 # don't print key presses
+"$LOADER" --library-path "$APPDIR/lib" "$APPDIR/vtkbd" off "$CON" >/dev/null 2>&1   # console keyboard off: no button-press text at all
 # Something on the screen while FastECU loads (instead of black)
 if [ -n "$1" ]; then show_screen fastecu-starting; else show_screen working; fi
 

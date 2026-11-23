@@ -11,6 +11,7 @@
 # The last Tune Manager screen ("Loading Tune Files") stays up while the menu starts.
 # v2 2026-11-23: "Working..." / "Loading Tune Files" / "Starting FastECU" screens in the black gaps
 #                 (FastECU-R36S/wait/*.fb), no key echo text after closing, menu sort name kept
+# v3 2026-11-23: console keyboard switched off (app/vtkbd) - no button-press text in the gaps
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG="$HERE/FastECU-R36S"
@@ -119,12 +120,14 @@ CON="/dev/$(cat /sys/class/tty/tty0/active 2>/dev/null)"
 [ -c "$CON" ] || CON=/dev/tty1
 printf '\033c\033[?25l' > "$CON" 2>/dev/null     # clear old text, hide the text cursor
 stty -F "$CON" -echo 2>/dev/null                 # don't print key presses
+VTKBD() { [ -f "$APPDIR/vtkbd" ] && run "$APPDIR/vtkbd" off "$CON" >/dev/null 2>&1; }
+VTKBD                                            # console keyboard off: no button-press text at all
 show_screen working
 RESTART_MENU=1
 LAST_SCREEN=tm-loading
 # Closing: the text screen stays clear and quiet (no button-press text while the menu starts
 # or the unit powers off), the last picture stays up until the menu draws.
-trap 'printf "\033c\033[?25l" > "$CON" 2>/dev/null; stty -F "$CON" -echo 2>/dev/null; show_screen "$LAST_SCREEN"; sync; [ "$RESTART_MENU" = 1 ] && systemctl start essway.service' EXIT
+trap 'printf "\033c\033[?25l" > "$CON" 2>/dev/null; stty -F "$CON" -echo 2>/dev/null; VTKBD; show_screen "$LAST_SCREEN"; sync; [ "$RESTART_MENU" = 1 ] && systemctl start essway.service' EXIT
 sleep 1
 
 export QT_PLUGIN_PATH="$APPDIR/plugins"
