@@ -6050,6 +6050,58 @@ static QString r36sCsvQuickViewsWindow(QWidget *parent, const QList<QPair<QStrin
     dlg.exec();
     return open;
 }
+// R36S: one graph of the CSV viewer: where it goes and the columns on it (side A first, then B)
+struct R36SCsvSlot { int g = 0; QRect box, head, plot; QList<int> ks; };
+    // ===== R36S: CSV viewer "Open another CSV..." (top row of the log list, Ctrl+O) =====
+    // Any CSV from any folder (Voryn's logs, a log copied from somewhere else ...).
+    // PC: the desktop's own file window. R36S: Qt's own file window, full screen, with ".." to go up
+    // a folder and FastECU-Files / datalogs / voryn_logs on the left (D-pad, Y = open, B = cancel,
+    // L1 / R1 = next / previous part). It starts in the folder used last (FastECU-Files/csv_other_folder.txt).
+    #include <QUrl>
+    #include <QAbstractItemView>
+ 
+    static QString r36sCsvPickOtherFile(QWidget *parent)
+    {
+        const QString keep = R36S_FILES_DIR + "csv_other_folder.txt";
+        QString start;
+        {
+            QFile f(keep);
+            if (f.open(QIODevice::ReadOnly | QIODevice::Text))
+                start = QString::fromUtf8(f.readLine()).trimmed();
+        }
+        if (start.isEmpty() || !QDir(start).exists())
+            start = R36S_FILES_DIR + "datalogs";
+        QFileDialog dlg(parent, "Open another CSV log", start, "CSV logs (*.csv *.CSV);;All files (*)");
+        dlg.setFileMode(QFileDialog::ExistingFile);
+        dlg.setAcceptMode(QFileDialog::AcceptOpen);
+        QScreen *scr = (parent && parent->screen()) ? parent->screen() : QGuiApplication::primaryScreen();
+        QRect avail = scr ? scr->availableGeometry() : QRect(0, 0, 640, 480);
+        if (avail.width() <= 800 || avail.height() <= 600)   // R36S (same test as Help > Controls)
+        {
+            dlg.setOption(QFileDialog::DontUseNativeDialog, true);
+            dlg.setFilter(QDir::AllDirs | QDir::Files | QDir::NoDot);   // ".." listed: Y on it = up a folder
+            QList<QUrl> side;
+            for (const QString &d : { R36S_FILES_DIR, R36S_FILES_DIR + "datalogs", R36S_FILES_DIR + "voryn_logs" })
+                if (QDir(d).exists())
+                    side << QUrl::fromLocalFile(QDir(d).absolutePath());
+            dlg.setSidebarUrls(side);
+            dlg.setGeometry(avail);                  // the whole screen
+            if (QSplitter *split = dlg.findChild<QSplitter *>("splitter"))
+                split->setSizes({ avail.width() / 4, avail.width() * 3 / 4 });   // folder names readable
+            QTimer::singleShot(0, &dlg, [&dlg]() {   // D-pad starts in the file list, not the name box
+                if (QAbstractItemView *v = dlg.findChild<QAbstractItemView *>("treeView"))
+                    v->setFocus();
+            });
+        }
+        if (dlg.exec() != QDialog::Accepted || dlg.selectedFiles().isEmpty())
+            return QString();
+        QString path = dlg.selectedFiles().first();
+        QFile out(keep);
+        if (out.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+            out.write((QFileInfo(path).absolutePath() + "\n").toUtf8());
+        return path;
+    }
+    // ===== end R36S CSV viewer "Open another CSV..." =====
 // ===== end R36S quick views =====
 class R36SCsvViewer : public QWidget
 {
@@ -6285,6 +6337,9 @@ private:
     QString viewName;            // quick view on screen ("" = the display values)     
     int viewStart = 0;           // saved log: first row at the left edge (the dotted line is pos, anywhere in the window)
     int plotLeft = 0, plotWidth = 0;   // where the graphs were drawn last (for clicks)
+        QPixmap graphsPic;           // R36S: the graph lines as last drawn (see paintGraphs)
+    QString graphsKey;           // what graphsPic shows
+    int graphsGen = 0;           // R36S: one more each time the log's numbers or the graph setup may have changed
     QVector<int> graph;          // per column: 0 = not shown, 1-4 = graph
     QVector<char> side;          // per column: 'A' or 'B'
     QVector<int> color;          // per column: 0-5, see r36sCsvColor
@@ -6531,6 +6586,7 @@ private:
     // Display values first (2 per graph, A then B), then anything picked by hand this session
     void applyAssignments()
     {
+        graphsGen++;                     // R36S: the graph picture is drawn again
         const R36SCsvData &d = data();
         int n = d.names.size();
         graph = QVector<int>(n, 0);
@@ -6603,6 +6659,8 @@ private:
     void openPicker()
     {
         if (data().names.isEmpty() || !shown.contains(sel))
+            return;
+        pickGraph = qMax(1, graph.value(sel));   // its graph now (a value not on a graph starts at 1)
         pickSide = side.value(sel, 'A');
         pickColor = color.value(sel, 0);
         pickRow = 0;
@@ -7019,34 +7077,31 @@ private:
    
     void paintGraphs(QPainter &p, const QRect &rAll)
     {
-        QRect r = rAll;                  // R36S: the table view takes the top part
+        QRect r = rAll;                  // R36S: the table view takes the bottom part
         const R36SCsvData &d = data();
-        p.fillRect(r, palette().base());
         QFont small = font();
         small.setPointSizeF(qMax(6.0, small.pointSizeF() - 1));
         p.setFont(small);
         QFontMetrics sfm(small);
         if (d.rows() == 0)
         {
+            p.fillRect(r, palette().base());
             p.setPen(palette().text().color());
             p.drawText(r, Qt::AlignCenter, d.names.isEmpty() ? "No log loaded" : "Waiting for data");
             return;
         }
-
-        // R36S: table view: the table on top, graph 1 under it (whole table: the table only)
+ 
+        // R36S: table view: the table at the bottom, graph 1 above it
         tableRect = QRect();
         if (tableMode && r36sCsvTable.valid())
         {
             int th = r.height() * 62 / 100;
             tableRect = QRect(r.x(), r.bottom() - th + 1, r.width(), th);
-            paintTable(p, tableRect);
-            p.setFont(small);
             r.setBottom(tableRect.top() - 1);
-            if (r.height() < 40)
-                return;
         }
-
-         // R36S: only the graphs that have a value on them share the height (an empty Graph 2 takes no room)
+        const bool graphsFit = tableRect.isNull() || r.height() >= 40;
+ 
+        // R36S: only the graphs that have a value on them share the height (an empty Graph 2 takes no room)
         QList<int> used;
         for (int g = 1; g <= 4; g++)
             if (graph.contains(g))
@@ -7056,25 +7111,107 @@ private:
         const int L = sfm.horizontalAdvance("-00000") + 6, R = L, hh = sfm.height() + 4;
         plotLeft = r.x() + L;
         plotWidth = r.width() - L - R;
+        // Live: the newest row (pos) is on the right edge, so the window fills the whole graph.
+        // A saved log: the window starts at viewStart and the dotted line (pos) can be anywhere in it.
+        const bool liveEdge = usingLive;
+        const int rows = d.rows(), a = liveEdge ? pos - win : viewStart;
+ 
+        // Where each graph goes and the values on it (side A first, then B)
+        QVector<R36SCsvSlot> panes;
+        const int G = used.size();
+        for (int gi = 0; gi < G; gi++)
+        {
+            R36SCsvSlot s;
+            s.g = used.at(gi);
+            int gh = r.height() / G, y0 = r.y() + gi * gh;
+            s.box = QRect(r.x(), y0, r.width(), gi == G - 1 ? r.bottom() - y0 + 1 : gh);
+            s.head = QRect(s.box.x(), s.box.y(), s.box.width(), hh);
+            s.plot = QRect(s.box.x() + L, s.box.y() + hh + 2, s.box.width() - L - R, s.box.height() - hh - 6);
+            for (int pass = 0; pass < 2; pass++)
+                for (int k = 0; k < graph.size(); k++)
+                    if (graph.at(k) == s.g && side.at(k) == (pass ? 'B' : 'A'))
+                        s.ks << k;
+            panes << s;
+        }
+ 
+        // R36S: the lines, frames and scales are kept as a picture and only drawn again when
+        // something they show changes (log, zoom, scroll, values on the graphs, window size).
+        // Moving the dotted line or the list highlight just puts the picture back.
+        const qreal dpr = graphs->devicePixelRatioF();
+        QString key = QString("%1|%2|%3|%4|%5|%6|%7|%8|%9").arg(int(usingLive)).arg(d.path).arg(rows).arg(a).arg(win)
+                          .arg(rAll.width()).arg(rAll.height()).arg(r.height()).arg(dpr);
+        key += QString("|%1|%2|%3|%4").arg(graphsGen).arg(d.time.first(), 0, 'f', 3).arg(d.time.last(), 0, 'f', 3).arg(int(graphsFit));
+        for (int k = 0; k < graph.size(); k++)
+            if (graph.at(k))
+                key += QString("|%1:%2%3%4").arg(k).arg(graph.at(k)).arg(QChar(side.value(k))).arg(color.value(k));
+        if (key != graphsKey || graphsPic.isNull())
+        {
+            graphsPic = QPixmap(rAll.size() * dpr);
+            graphsPic.setDevicePixelRatio(dpr);
+            graphsPic.fill(palette().base().color());
+            QPainter q(&graphsPic);
+            q.translate(-rAll.topLeft());
+            q.setFont(small);
+            if (graphsFit)
+                paintGraphLines(q, panes, a, rows, L, R);
+            graphsKey = key;
+        }
+        p.drawPixmap(rAll.topLeft(), graphsPic);
+ 
+        if (!tableRect.isNull())
+        {
+            paintTable(p, tableRect);
+            p.setFont(small);
+        }
+        if (!graphsFit)
+            return;
         if (used.isEmpty())
         {
             p.setPen(palette().text().color());
             p.drawText(r, Qt::AlignCenter, "No values on the graphs\nY or A on a value to add one");
             return;
         }
-        // Live: the newest row (pos) is on the right edge, so the window fills the whole graph.
-        // A saved log: the window starts at viewStart and the dotted line (pos) can be anywhere in it.
-        const bool liveEdge = usingLive;
-        const int rows = d.rows(), a = liveEdge ? pos - win : viewStart;
-        const int G = used.size();
-        const int gh = r.height() / G;
-        for (int gi = 0; gi < G; gi++)
+        // header: side, name and the value at the marker, in the line's colour
+        for (const R36SCsvSlot &s : panes)
         {
-            const int g = used.at(gi);
-            int y0 = r.y() + gi * gh;
-            QRect box(r.x(), y0, r.width(), gi == G - 1 ? r.bottom() - y0 + 1 : gh);
-            QRect head(box.x(), box.y(), box.width(), hh);
-            QRect plot(box.x() + L, box.y() + hh + 2, box.width() - L - R, box.height() - hh - 6);
+            if (s.ks.isEmpty() || s.plot.width() < 10 || s.plot.height() < 10)
+                continue;
+            int itemW = (s.head.width() - 8) / s.ks.size();
+            for (int i = 0; i < s.ks.size(); i++)
+            {
+                int k = s.ks.at(i);
+                bool isB = side.at(k) == 'B';
+                QString pre = QString("%1: ").arg(side.at(k)), val = " " + valueText(k);
+                int nameW = itemW - sfm.horizontalAdvance(pre + val) - 8;
+                QString txt = pre + sfm.elidedText(d.names.at(k), Qt::ElideRight, qMax(10, nameW)) + val;
+                p.setPen(r36sCsvColor(color.value(k)));
+                // A values from the left (their scale is on the left), B values from the right
+                QRect cell(s.head.x() + 4 + i * itemW, s.head.y(), itemW, s.head.height());
+                p.drawText(cell, Qt::AlignVCenter | (isB ? Qt::AlignRight : Qt::AlignLeft), txt);
+            }
+        }
+        // dotted line (saved logs only): the values in the list and the headers are read here.
+        // Drawn with the same x formula as the data lines, so it sits on the row at any zoom.
+        // Live has no dotted line; the values shown are the newest row, at the right edge.
+        if (!liveEdge && plotWidth > 10)
+        {
+            const double xs = double(plotWidth - 1) / win;
+            int mx = int(plotLeft + (pos - a) * xs + 0.5);
+            QPen dash(palette().text().color(), 1, Qt::DashLine);
+            p.setPen(dash);
+            p.drawLine(mx, r.top(), mx, r.bottom());
+        }
+    }
+ 
+    // R36S: the part of the graphs that doesn't move with the dotted line: frames, scales, lines.
+    // Drawn into graphsPic by paintGraphs, only when something it shows has changed.
+    void paintGraphLines(QPainter &p, const QVector<R36SCsvSlot> &panes, int a, int rows, int L, int R)
+    {
+        const R36SCsvData &d = data();
+        for (int gi = 0; gi < panes.size(); gi++)
+        {
+            const R36SCsvSlot &s = panes.at(gi);
+            const QRect &box = s.box, &head = s.head, &plot = s.plot;
             if (gi > 0)
             {
                 p.setPen(palette().mid().color());
@@ -7085,38 +7222,18 @@ private:
             p.setPen(palette().mid().color());
             p.drawRect(plot.adjusted(0, 0, -1, -1));
             p.drawLine(plot.left(), plot.center().y(), plot.right(), plot.center().y());
-
-            QList<int> ks;
-            for (int pass = 0; pass < 2; pass++)
-                for (int k = 0; k < graph.size(); k++)
-                    if (graph.at(k) == g && side.at(k) == (pass ? 'B' : 'A'))
-                        ks << k;
+            const QList<int> &ks = s.ks;
             if (ks.isEmpty())
             {
-                p.setPen(palette().mid().color());
-                p.drawText(head.adjusted(L, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft, QString("Graph %1: empty").arg(g));
+                p.drawText(head.adjusted(L, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft, QString("Graph %1: empty").arg(s.g));
                 continue;
             }
-            // header: side, name and the value at the marker, in the line's colour
-            int itemW = (head.width() - 8) / ks.size();
-            for (int i = 0; i < ks.size(); i++)
-            {
-                int k = ks.at(i);
-                bool isB = side.at(k) == 'B';
-                QString pre = QString("%1: ").arg(side.at(k)), val = " " + valueText(k);
-                int nameW = itemW - sfm.horizontalAdvance(pre + val) - 8;
-                QString txt = pre + sfm.elidedText(d.names.at(k), Qt::ElideRight, qMax(10, nameW)) + val;
-                p.setPen(r36sCsvColor(color.value(k)));
-                // A values from the left (their scale is on the left), B values from the right
-                QRect cell(head.x() + 4 + i * itemW, head.y(), itemW, head.height());
-                p.drawText(cell, Qt::AlignVCenter | (isB ? Qt::AlignRight : Qt::AlignLeft), txt);
-            }
-            for (char s : { 'A', 'B' })
+            for (char sd : { 'A', 'B' })
             {
                 float lo = FLT_MAX, hi = -FLT_MAX;
                 int first = -1, decs = 0;
                 for (int k : ks)
-                    if (side.at(k) == s)
+                    if (side.at(k) == sd)
                     {
                         if (first < 0) first = k;
                         lo = qMin(lo, d.lo.at(k));
@@ -7133,9 +7250,9 @@ private:
                 // scale labels: top, middle, bottom
                 p.setPen(r36sCsvColor(color.value(first)));
                 int ld = qMin(decs, 1);
-                QRect lab = s == 'A' ? QRect(box.x(), plot.y(), L - 4, plot.height())
-                                     : QRect(plot.right() + 4, plot.y(), R - 4, plot.height());
-                Qt::Alignment h = s == 'A' ? Qt::AlignRight : Qt::AlignLeft;
+                QRect lab = sd == 'A' ? QRect(box.x(), plot.y(), L - 4, plot.height())
+                                      : QRect(plot.right() + 4, plot.y(), R - 4, plot.height());
+                Qt::Alignment h = sd == 'A' ? Qt::AlignRight : Qt::AlignLeft;
                 p.drawText(lab, h | Qt::AlignTop, QString::number(hi, 'f', ld));
                 p.drawText(lab, h | Qt::AlignVCenter, QString::number((hi + lo) / 2, 'f', ld));
                 p.drawText(lab, h | Qt::AlignBottom, QString::number(lo, 'f', ld));
@@ -7143,13 +7260,14 @@ private:
                 p.setClipRect(plot.adjusted(1, 1, -1, -1));
                 const int i0 = qMax(0, a), i1 = qMin(rows - 1, a + win);
                 const double xs = double(plot.width() - 1) / win, ys = double(plot.height() - 1) / (hi - lo);
+                const bool dense = i1 - i0 > plot.width() * 2;
                 for (int k : ks)
                 {
-                    if (side.at(k) != s || i1 < i0)
+                    if (side.at(k) != sd || i1 < i0)
                         continue;
                     const QVector<float> &c = d.cols.at(k);
                     QPolygonF line;
-                    if (i1 - i0 <= plot.width() * 2)
+                    if (!dense)
                         for (int i = i0; i <= i1; i++)
                             line << QPointF(plot.x() + (i - a) * xs, plot.bottom() - (c.at(i) - lo) * ys);
                     else   // more rows than pixels: min and max per pixel column
@@ -7176,22 +7294,15 @@ private:
                             }
                         }
                     }
-                    p.setPen(QPen(r36sCsvColor(color.value(k)), 1.5));
+                    // R36S: zoomed out (more rows than pixels) the line is a thin 1-pixel pen: a 1.5 pen
+                    // on that up-and-down line took seconds on a big log. Zoomed in: 1.5 as before.
+                    QPen pen(r36sCsvColor(color.value(k)), dense ? 1.0 : 1.5);
+                    pen.setCosmetic(dense);
+                    p.setPen(pen);
                     p.drawPolyline(line);
                 }
                 p.setClipping(false);
             }
-        }
-        // dotted line (saved logs only): the values in the list and the headers are read here.
-        // Drawn with the same x formula as the data lines, so it sits on the row at any zoom.
-        // Live has no dotted line; the values shown are the newest row, at the right edge.
-        if (!liveEdge && plotWidth > 10)
-        {
-            const double xs = double(plotWidth - 1) / win;
-            int mx = int(plotLeft + (pos - a) * xs + 0.5);
-            QPen dash(palette().text().color(), 1, Qt::DashLine);
-            p.setPen(dash);
-            p.drawLine(mx, r.top(), mx, r.bottom());
         }
     }
 
@@ -8203,227 +8314,401 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
     return box;
 }
 
-// ===== R36S desktops (L1 / R1) =====
-// L1 and R1 send Shift+Tab and Tab. On the FastECU screen and on the other desktops they
-// switch desktops; in dialogs (Log values, Set value, Settings ...) they stay Tab / Shift+Tab.
-// Desktops 2-4 are pages in one separate full-screen window with no FastECU menu, toolbar or
-// status bar, so FastECU's shortcuts (Start, FN+Start, Connect ...) do not reach them.
-// Switching never opens or closes a window: pages flip inside that window, and going to or
-// from FastECU only raises one window above the other. Logging and CSV keep running.
-#include <QApplication>
-#include <QPointer>
-#include <QStackedWidget>
-
-void r36sShowControls(QWidget *parent);   // R36S: Help > Controls (defined below)
-static const char *R36S_DESKTOP_NAMES[] = { "FastECU", "CSV viewer", "2D / 3D"};
-static const int R36S_DESKTOP_COUNT = 3;
-
-static QPointer<QMainWindow> r36sDeskMain;       // desktop 1 = FastECU main window
-static QPointer<QWidget> r36sDeskOverlay;        // one window holding desktops 2-4
-static QPointer<QStackedWidget> r36sDeskStack;   // its pages: index 0 = desktop 2
-
-// Fill one desktop. Each later step replaces the placeholder for its own desktop here.
-static void r36sDesktopBuild(int index, QWidget *page)
-{
-    QVBoxLayout *layout = new QVBoxLayout(page);
-    QLabel *title = new QLabel(R36S_DESKTOP_NAMES[index], page);
-    QFont font = title->font();
-    font.setPointSize(24);
-    font.setBold(true);
-    title->setFont(font);
-    title->setAlignment(Qt::AlignCenter);
-    QLabel *info = new QLabel(QString("Desktop %1 of %2\n\nComing soon\n\nL1 / R1: switch desktops")
-                                  .arg(index + 1).arg(R36S_DESKTOP_COUNT), page);
-    info->setAlignment(Qt::AlignCenter);
-    layout->addStretch();
-    layout->addWidget(title);
-    layout->addWidget(info);
-    layout->addStretch();
-}
-
-static QWidget *r36sDesktopOverlay()
-{
-    if (!r36sDeskOverlay)
+    // ===== R36S desktops (L1 / R1) =====
+    // L1 and R1 send Shift+Tab and Tab. On the FastECU screen and on the other desktops they
+    // switch desktops; in dialogs (Log values, Set value, Settings ...) they stay Tab / Shift+Tab.
+    // R36S (small screen): desktops 2-3 are pages in one separate full-screen window with no FastECU
+    // menu, toolbar or status bar, so FastECU's shortcuts (Start, FN+Start, Connect ...) do not reach
+    // them. Switching never opens or closes a window: pages flip inside that window, and going to or
+    // from FastECU only raises one window above the other.
+    // PC (bigger screen): the CSV viewer and 2D / 3D are each a normal window (title bar, minimize,
+    // maximize, close) that can be dragged anywhere, e.g. next to FastECU or onto a second monitor.
+    // Close only hides it; Tab brings it back. Where they were is kept in FastECU-Files/pc_windows.txt.
+    // Logging and CSV keep running either way.
+    #include <QApplication>
+    #include <QPointer>
+    #include <QStackedWidget>
+    
+    void r36sShowControls(QWidget *parent);   // R36S: Help > Controls (defined below)
+    static const char *R36S_DESKTOP_NAMES[] = { "FastECU", "CSV viewer", "2D / 3D"};
+    static const int R36S_DESKTOP_COUNT = 3;
+    
+    static QPointer<QMainWindow> r36sDeskMain;       // desktop 1 = FastECU main window
+    static QPointer<QWidget> r36sDeskOverlay;        // R36S: one window holding desktops 2-3
+    static QPointer<QStackedWidget> r36sDeskStack;   // its pages: index 0 = desktop 2
+    static QPointer<QWidget> r36sDeskWin[R36S_DESKTOP_COUNT];   // PC: desktops 2-3, each its own window ([0] unused)
+    
+    // R36S or PC? Same test as Help > Controls: a small screen (640 x 480) = the R36S, pages in one
+    // full-screen window. A bigger screen = the PC, normal windows.
+    // FASTECU_DESKTOPS=pages or =windows forces one of them (to try the R36S way on the PC).
+    static bool r36sDeskPages()
     {
-        // No parent, so it can go below FastECU; it does not keep FastECU open when FastECU closes
-        QWidget *w = new QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint);
-        w->setObjectName("r36sDesktops");
-        w->setWindowTitle("FastECU desktops");
-        w->setAttribute(Qt::WA_QuitOnClose, false);
-        w->setFocusPolicy(Qt::StrongFocus);
-        w->setAutoFillBackground(true);   // FastECU's own colours
-        QVBoxLayout *layout = new QVBoxLayout(w);
-        layout->setContentsMargins(0, 0, 0, 0);
-                // R36S: same blue highlight on the PC as on the R36S (Ubuntu would use its orange accent)
+        static int pages = -1;
+        if (pages < 0)
         {
-            QPalette pal = w->palette();
-            pal.setColor(QPalette::Highlight, QColor(48, 140, 198));
-            pal.setColor(QPalette::HighlightedText, Qt::white);
-            pal.setColor(QPalette::Mid, QColor(160, 160, 160));   // line between graphs, visible on every system            
-            w->setPalette(pal);
-        }
-        QStackedWidget *stack = new QStackedWidget(w);
-        // R36S: small menu bar like FastECU's own. File: Open log (CSV page only) / Quit, Help: Controls
-        {
-            QMenuBar *bar = new QMenuBar(w);
-            QMenu *file = bar->addMenu("File");
-            QAction *openLog = file->addAction("Open log");
-            file->addSeparator();
-            QAction *quit = file->addAction("Quit");
-            // R36S: Edit (CSV viewer page only): View values / Math channels
-            QMenu *edit = bar->addMenu("Edit");
-            QAction *viewValues = edit->addAction("View values...   (FN+X)");
-            QAction *mathChannels = edit->addAction("Math channels...   (FN+A)");
-            QObject::connect(viewValues, &QAction::triggered, viewValues, []() {
-                if (r36sCsvViewer)
-                    r36sCsvViewer->showViewValues();
-            });
-            QObject::connect(mathChannels, &QAction::triggered, mathChannels, []() {
-                if (r36sCsvViewer)
-                    r36sCsvViewer->showMath();
-            });
-                        edit->addSeparator();
-            QAction *tableView = edit->addAction("Table view on / off   (FN+B)");
-            QAction *tableViews = edit->addAction("Table views...");
-                        edit->addSeparator();
-            QAction *quickViews = edit->addAction("Quick views...");
-            QAction *nextView = edit->addAction("Next quick view   (FN+Y)");
-            QObject::connect(quickViews, &QAction::triggered, quickViews, []() {
-                if (r36sCsvViewer)
-                    r36sCsvViewer->showQuickViews();
-            });
-            QObject::connect(nextView, &QAction::triggered, nextView, []() {
-                if (r36sCsvViewer)
-                    r36sCsvViewer->showNextQuickView();
-            });
-            QObject::connect(tableView, &QAction::triggered, tableView, []() {
-                if (r36sCsvViewer)
-                    r36sCsvViewer->showTableCycle();
-            });
-            QObject::connect(tableViews, &QAction::triggered, tableViews, []() {
-                if (r36sCsvViewer)
-                    r36sCsvViewer->showTableViews();
-            });
-            QObject::connect(stack, &QStackedWidget::currentChanged, edit, [edit](int page) {
-                edit->menuAction()->setVisible(page == 0);   // page 0 = CSV viewer
-            });
-            QMenu *help = bar->addMenu("Help");
-            QAction *controls = help->addAction("Controls (PC / R36S)");
-            QObject::connect(file, &QMenu::aboutToShow, file, [openLog, stack]() {
-                openLog->setVisible(stack->currentIndex() == 0);   // page 0 = CSV viewer
-            });
-            QObject::connect(openLog, &QAction::triggered, openLog, []() {
-                if (r36sCsvViewer)
-                    r36sCsvViewer->showLogList();
-            });
-            QObject::connect(quit, &QAction::triggered, quit, []() {
-                if (MainWindow *m = qobject_cast<MainWindow*>(r36sDeskMain.data()))
-                    m->r36s_safe_quit();
-            });
-            QObject::connect(controls, &QAction::triggered, controls, [w]() { r36sShowControls(w); });
-            layout->setMenuBar(bar);
-        }        
-        for (int i = 1; i < R36S_DESKTOP_COUNT; i++)
-        {
-            QWidget *page;
-            if (i == 1)
-                page = r36sCsvViewerCreate(stack);       // desktop 2 = CSV viewer
-            else if (i == 2)
-                page = r36sGraphViewCreate(stack);       // desktop 3 = 2D / 3D graph
+            QString force = qEnvironmentVariable("FASTECU_DESKTOPS").trimmed().toLower();
+            if (force == "pages")
+                pages = 1;
+            else if (force == "windows")
+                pages = 0;
             else
             {
-                page = new QWidget(stack);
-                r36sDesktopBuild(i, page);
+                QScreen *s = QGuiApplication::primaryScreen();
+                QRect avail = s ? s->availableGeometry() : QRect(0, 0, 640, 480);
+                pages = (avail.width() <= 800 || avail.height() <= 600) ? 1 : 0;
             }
-            stack->addWidget(page);
         }
-        layout->addWidget(stack);
-        r36sDeskOverlay = w;
-        r36sDeskStack = stack;
+        return pages == 1;
     }
-    return r36sDeskOverlay;
-}
-
-// Which desktop a window is: 0 = FastECU, 1-3 = the others, -1 = a dialog or anything else
-static int r36sDesktopIndexOf(QWidget *w)
-{
-    if (!w)
+    
+    // Fill one desktop. Each later step replaces the placeholder for its own desktop here.
+    static void r36sDesktopBuild(int index, QWidget *page)
+    {
+        QVBoxLayout *layout = new QVBoxLayout(page);
+        QLabel *title = new QLabel(R36S_DESKTOP_NAMES[index], page);
+        QFont font = title->font();
+        font.setPointSize(24);
+        font.setBold(true);
+        title->setFont(font);
+        title->setAlignment(Qt::AlignCenter);
+        QLabel *info = new QLabel(QString("Desktop %1 of %2\n\nComing soon\n\nL1 / R1: switch desktops")
+                                      .arg(index + 1).arg(R36S_DESKTOP_COUNT), page);
+        info->setAlignment(Qt::AlignCenter);
+        layout->addStretch();
+        layout->addWidget(title);
+        layout->addWidget(info);
+        layout->addStretch();
+    }
+    
+    // The look shared by the R36S window and the PC windows
+    static void r36sDeskStyle(QWidget *w)
+    {
+        w->setAttribute(Qt::WA_QuitOnClose, false);   // closing it never quits FastECU
+        w->setFocusPolicy(Qt::StrongFocus);
+        w->setAutoFillBackground(true);   // FastECU's own colours
+        // R36S: same blue highlight on the PC as on the R36S (Ubuntu would use its orange accent)
+        QPalette pal = w->palette();
+        pal.setColor(QPalette::Highlight, QColor(48, 140, 198));
+        pal.setColor(QPalette::HighlightedText, Qt::white);
+        pal.setColor(QPalette::Mid, QColor(160, 160, 160));   // line between graphs, visible on every system
+        w->setPalette(pal);
+    }
+    
+    // R36S: small menu bar like FastECU's own. File: Open log (CSV page only) / Quit, Edit (CSV page
+    // only), Help: Controls. stack = the R36S window's pages (menus follow the page showing);
+    // nullptr = a PC window holding one page: page 0 = CSV viewer, 1 = 2D / 3D.
+    static QMenuBar *r36sDeskMenuBar(QWidget *w, QStackedWidget *stack, int page)
+    {
+        QMenuBar *bar = new QMenuBar(w);
+        QMenu *file = bar->addMenu("File");
+        QAction *openLog = file->addAction("Open log");
+        file->addSeparator();
+        QAction *quit = file->addAction("Quit");
+        // R36S: Edit (CSV viewer page only): View values / Math channels
+        QMenu *edit = bar->addMenu("Edit");
+        QAction *viewValues = edit->addAction("View values...   (FN+X)");
+        QAction *mathChannels = edit->addAction("Math channels...   (FN+A)");
+        QObject::connect(viewValues, &QAction::triggered, viewValues, []() {
+            if (r36sCsvViewer)
+                r36sCsvViewer->showViewValues();
+        });
+        QObject::connect(mathChannels, &QAction::triggered, mathChannels, []() {
+            if (r36sCsvViewer)
+                r36sCsvViewer->showMath();
+        });
+        edit->addSeparator();
+        QAction *tableView = edit->addAction("Table view on / off   (FN+B)");
+        QAction *tableViews = edit->addAction("Table views...");
+        edit->addSeparator();
+        QAction *quickViews = edit->addAction("Quick views...");
+        QAction *nextView = edit->addAction("Next quick view   (FN+Y)");
+        QObject::connect(quickViews, &QAction::triggered, quickViews, []() {
+            if (r36sCsvViewer)
+                r36sCsvViewer->showQuickViews();
+        });
+        QObject::connect(nextView, &QAction::triggered, nextView, []() {
+            if (r36sCsvViewer)
+                r36sCsvViewer->showNextQuickView();
+        });
+        QObject::connect(tableView, &QAction::triggered, tableView, []() {
+            if (r36sCsvViewer)
+                r36sCsvViewer->showTableCycle();
+        });
+        QObject::connect(tableViews, &QAction::triggered, tableViews, []() {
+            if (r36sCsvViewer)
+                r36sCsvViewer->showTableViews();
+        });
+        if (stack)
+            QObject::connect(stack, &QStackedWidget::currentChanged, edit, [edit](int now) {
+                edit->menuAction()->setVisible(now == 0);   // page 0 = CSV viewer
+            });
+        else
+            edit->menuAction()->setVisible(page == 0);
+        QMenu *help = bar->addMenu("Help");
+        QAction *controls = help->addAction("Controls (PC / R36S)");
+        QObject::connect(file, &QMenu::aboutToShow, file, [openLog, stack, page]() {
+            openLog->setVisible((stack ? stack->currentIndex() : page) == 0);   // page 0 = CSV viewer
+        });
+        QObject::connect(openLog, &QAction::triggered, openLog, []() {
+            if (r36sCsvViewer)
+                r36sCsvViewer->showLogList();
+        });
+        QObject::connect(quit, &QAction::triggered, quit, []() {
+            if (MainWindow *m = qobject_cast<MainWindow*>(r36sDeskMain.data()))
+                m->r36s_safe_quit();
+        });
+        QObject::connect(controls, &QAction::triggered, controls, [w]() { r36sShowControls(w); });
+        return bar;
+    }
+    
+    // R36S: the one full-screen window, desktops 2-3 as pages
+    static QWidget *r36sDesktopOverlay()
+    {
+        if (!r36sDeskOverlay)
+        {
+            // No parent, so it can go below FastECU; it does not keep FastECU open when FastECU closes
+            QWidget *w = new QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint);
+            w->setObjectName("r36sDesktops");
+            w->setWindowTitle("FastECU desktops");
+            r36sDeskStyle(w);
+            QVBoxLayout *layout = new QVBoxLayout(w);
+            layout->setContentsMargins(0, 0, 0, 0);
+            QStackedWidget *stack = new QStackedWidget(w);
+            layout->setMenuBar(r36sDeskMenuBar(w, stack, 0));
+            for (int i = 1; i < R36S_DESKTOP_COUNT; i++)
+            {
+                QWidget *page;
+                if (i == 1)
+                    page = r36sCsvViewerCreate(stack);       // desktop 2 = CSV viewer
+                else if (i == 2)
+                    page = r36sGraphViewCreate(stack);       // desktop 3 = 2D / 3D graph
+                else
+                {
+                    page = new QWidget(stack);
+                    r36sDesktopBuild(i, page);
+                }
+                stack->addWidget(page);
+            }
+            layout->addWidget(stack);
+            r36sDeskOverlay = w;
+            r36sDeskStack = stack;
+        }
+        return r36sDeskOverlay;
+    }
+    
+    // ---- PC: where the CSV viewer / 2D / 3D windows were (FastECU-Files/pc_windows.txt) ----
+    static const char *R36S_DESK_KEYS[R36S_DESKTOP_COUNT] = { "", "csv", "graph" };
+    
+    static QMap<QString, QByteArray> r36sDeskPlacesRead()
+    {
+        QMap<QString, QByteArray> out;
+        QFile f(R36S_FILES_DIR + "pc_windows.txt");
+        if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+            return out;
+        while (!f.atEnd())
+        {
+            QString line = QString::fromUtf8(f.readLine()).trimmed();
+            if (line.startsWith('#') || !line.contains('='))
+                continue;
+            out.insert(line.section('=', 0, 0).trimmed().toLower(),
+                       QByteArray::fromBase64(line.section('=', 1).trimmed().toLatin1()));
+        }
+        return out;
+    }
+    
+    static void r36sDeskPlacesSave()
+    {
+        if (r36sDeskPages())
+            return;                                  // R36S: always full screen, nothing to keep
+        QMap<QString, QByteArray> places = r36sDeskPlacesRead();
+        bool changed = false;
+        for (int i = 1; i < R36S_DESKTOP_COUNT; i++)
+            if (r36sDeskWin[i])
+            {
+                QByteArray g = r36sDeskWin[i]->saveGeometry();
+                if (places.value(R36S_DESK_KEYS[i]) != g)
+                {
+                    places.insert(R36S_DESK_KEYS[i], g);
+                    changed = true;
+                }
+            }
+        if (!changed)
+            return;
+        QFile f(R36S_FILES_DIR + "pc_windows.txt");
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+            return;
+        QTextStream os(&f);
+        os << "# PC: where the CSV viewer and 2D / 3D windows were last (FastECU writes this; delete it to reset)\n";
+        for (auto it = places.constBegin(); it != places.constEnd(); ++it)
+            os << it.key() << " = " << QString::fromLatin1(it.value().toBase64()) << "\n";
+    }
+    
+    // PC: keeps the place when the window is closed (hidden)
+    class R36SDeskPlaceSaver : public QObject
+    {
+    public:
+        using QObject::QObject;
+    protected:
+        bool eventFilter(QObject *obj, QEvent *event) override
+        {
+            if (event->type() == QEvent::Hide)
+                r36sDeskPlacesSave();
+            return QObject::eventFilter(obj, event);
+        }
+    };
+    
+    // PC: desktop 2 or 3 as a normal window (title bar: minimize / maximize / close)
+    static QWidget *r36sDeskWindow(int index)
+    {
+        if (!r36sDeskWin[index])
+        {
+            QWidget *w = new QWidget(nullptr, Qt::Window);   // no parent: moves on its own, own taskbar entry
+            w->setObjectName(QString("r36sDesktop%1").arg(index));
+            w->setWindowTitle(QString("FastECU - %1").arg(R36S_DESKTOP_NAMES[index]));
+            if (r36sDeskMain)
+                w->setWindowIcon(r36sDeskMain->windowIcon());
+            r36sDeskStyle(w);
+            QVBoxLayout *layout = new QVBoxLayout(w);
+            layout->setContentsMargins(0, 0, 0, 0);
+            layout->setMenuBar(r36sDeskMenuBar(w, nullptr, index - 1));
+            layout->addWidget(index == 1 ? r36sCsvViewerCreate(w) : r36sGraphViewCreate(w));
+            // Where it was last time; the first time: the right half of FastECU's screen
+        // Where it was last time; the first time: the same size as FastECU's main window,
+        // a little down and right of it (2D / 3D a little more), so the title bars show
+        QByteArray g = r36sDeskPlacesRead().value(R36S_DESK_KEYS[index]);
+        if (g.isEmpty() || !w->restoreGeometry(g))
+        {
+            QScreen *s = r36sDeskMain && r36sDeskMain->screen() ? r36sDeskMain->screen() : QGuiApplication::primaryScreen();
+            QRect a = s ? s->availableGeometry() : QRect(0, 0, 1280, 800);
+            QRect m = r36sDeskMain ? r36sDeskMain->geometry() : QRect(a.x() + 40, a.y() + 40, 900, 700);
+            QSize size = m.size().boundedTo(a.size());
+            QPoint at = m.topLeft() + QPoint(40, 40) * index;
+            at.setX(qBound(a.left(), at.x(), qMax(a.left(), a.right() - size.width())));   // stays on the screen
+            at.setY(qBound(a.top(), at.y(), qMax(a.top(), a.bottom() - size.height())));
+            w->resize(size);
+            w->move(at);
+        }
+            w->installEventFilter(new R36SDeskPlaceSaver(w));
+            r36sDeskWin[index] = w;
+        }
+        return r36sDeskWin[index];
+    }
+    
+    // The page that takes the keys on desktop 2 / 3
+    static QWidget *r36sDeskPage(int index)
+    {
+        if (index == 1)
+            return r36sCsvViewer.data();
+        if (index == 2)
+            return r36sGraphView.data();
+        return nullptr;
+    }
+    
+    // Which desktop a window is: 0 = FastECU, 1-2 = the others, -1 = a dialog or anything else
+    static int r36sDesktopIndexOf(QWidget *w)
+    {
+        if (!w)
+            return -1;
+        if (w == r36sDeskMain)
+            return 0;
+        if (r36sDeskOverlay && w == r36sDeskOverlay && r36sDeskStack)
+            return r36sDeskStack->currentIndex() + 1;
+        for (int i = 1; i < R36S_DESKTOP_COUNT; i++)
+            if (r36sDeskWin[i] && w == r36sDeskWin[i])
+                return i;
         return -1;
-    if (w == r36sDeskMain)
-        return 0;
-    if (r36sDeskOverlay && w == r36sDeskOverlay && r36sDeskStack)
-        return r36sDeskStack->currentIndex() + 1;
-    return -1;
-}
-
-static void r36sDesktopShow(int current, int index)
-{
-    QMainWindow *win = r36sDeskMain;
-    if (!win)
-        return;
-    index = ((index % R36S_DESKTOP_COUNT) + R36S_DESKTOP_COUNT) % R36S_DESKTOP_COUNT;
-    if (index == current)
-        return;
-    if (index == 0)
-    {
-        win->raise();
-        win->activateWindow();
-        if (r36sDeskOverlay)
-            r36sDeskOverlay->lower();   // stays open behind FastECU
-        return;
     }
-    QWidget *overlay = r36sDesktopOverlay();
-    r36sDeskStack->setCurrentIndex(index - 1);   // flip the page in place
-    r36sDeskStack->currentWidget()->setFocus();   // keys go to that desktop
-    if (current == 0)
+    
+    static void r36sDesktopShow(int current, int index)
     {
-        overlay->setGeometry(win->geometry());   // same place and size as FastECU (full screen on the R36S)
-        if (!overlay->isVisible())
-            overlay->show();                     // only the first time
-        overlay->raise();
-        overlay->activateWindow();
-        r36sDeskStack->currentWidget()->setFocus();
+        QMainWindow *win = r36sDeskMain;
+        if (!win)
+            return;
+        index = ((index % R36S_DESKTOP_COUNT) + R36S_DESKTOP_COUNT) % R36S_DESKTOP_COUNT;
+        if (index == current)
+            return;
+        if (!r36sDeskPages())
+        {
+            // PC: bring that window up (open it the first time, back from minimized or closed).
+            // The others stay where they are, so two can be side by side.
+            QWidget *w = index == 0 ? static_cast<QWidget*>(win) : r36sDeskWindow(index);
+            if (w->isMinimized())
+                w->setWindowState(w->windowState() & ~Qt::WindowMinimized);
+            if (!w->isVisible())
+                w->show();
+            w->raise();
+            w->activateWindow();
+            if (QWidget *page = r36sDeskPage(index))
+                page->setFocus();                    // keys go to that desktop
+            return;
+        }
+        if (index == 0)
+        {
+            win->raise();
+            win->activateWindow();
+            if (r36sDeskOverlay)
+                r36sDeskOverlay->lower();   // stays open behind FastECU
+            return;
+        }
+        QWidget *overlay = r36sDesktopOverlay();
+        r36sDeskStack->setCurrentIndex(index - 1);   // flip the page in place
+        r36sDeskStack->currentWidget()->setFocus();   // keys go to that desktop
+        if (current == 0)
+        {
+            overlay->setGeometry(win->geometry());   // same place and size as FastECU (full screen on the R36S)
+            if (!overlay->isVisible())
+                overlay->show();                     // only the first time
+            overlay->raise();
+            overlay->activateWindow();
+            r36sDeskStack->currentWidget()->setFocus();
+        }
     }
-}
-
-class R36SDesktopSwitcher : public QObject
-{
-public:
-    explicit R36SDesktopSwitcher(QObject *parent) : QObject(parent) {}
-protected:
-    bool eventFilter(QObject *obj, QEvent *event) override
+    
+    class R36SDesktopSwitcher : public QObject
     {
-        Q_UNUSED(obj)
-        if (event->type() != QEvent::KeyPress)
-            return false;
-        QKeyEvent *ke = static_cast<QKeyEvent*>(event);
-        if (ke->modifiers() & (Qt::ControlModifier | Qt::AltModifier))
-            return false;
-        bool prev = ke->key() == Qt::Key_Backtab ||
-                    (ke->key() == Qt::Key_Tab && (ke->modifiers() & Qt::ShiftModifier));
-        bool next = ke->key() == Qt::Key_Tab && !prev;
-        if (!next && !prev)
-            return false;
-        if (QApplication::activeModalWidget() || QApplication::activePopupWidget())
-            return false;                       // dialog or open list: normal Tab
-        int current = r36sDesktopIndexOf(QApplication::activeWindow());
-        if (current < 0)
-            return false;                       // non-desktop window: normal Tab
-        if (!ke->isAutoRepeat() && !r36sEcuBusy)
-            r36sDesktopShow(current, current + (next ? 1 : -1));
-        return true;                            // on a desktop Tab never moves focus
+    public:
+        explicit R36SDesktopSwitcher(QObject *parent) : QObject(parent) {}
+    protected:
+        bool eventFilter(QObject *obj, QEvent *event) override
+        {
+            Q_UNUSED(obj)
+            if (event->type() != QEvent::KeyPress)
+                return false;
+            QKeyEvent *ke = static_cast<QKeyEvent*>(event);
+            if (ke->modifiers() & (Qt::ControlModifier | Qt::AltModifier))
+                return false;
+            bool prev = ke->key() == Qt::Key_Backtab ||
+                        (ke->key() == Qt::Key_Tab && (ke->modifiers() & Qt::ShiftModifier));
+            bool next = ke->key() == Qt::Key_Tab && !prev;
+            if (!next && !prev)
+                return false;
+            if (QApplication::activeModalWidget() || QApplication::activePopupWidget())
+                return false;                       // dialog or open list: normal Tab
+            int current = r36sDesktopIndexOf(QApplication::activeWindow());
+            if (current < 0)
+                return false;                       // non-desktop window: normal Tab
+            if (!ke->isAutoRepeat() && !r36sEcuBusy)
+                r36sDesktopShow(current, current + (next ? 1 : -1));
+            return true;                            // on a desktop Tab never moves focus
+        }
+    };
+    
+    // Called once from the MainWindow constructor
+    void r36sDesktopsInstall(QMainWindow *win)
+    {
+        r36sDeskMain = win;
+        QObject::connect(win, &QObject::destroyed, []() {
+            r36sDeskPlacesSave();                    // PC: keep where the windows are
+            delete r36sDeskOverlay.data();
+            for (int i = 1; i < R36S_DESKTOP_COUNT; i++)
+                delete r36sDeskWin[i].data();
+        });
+        QObject::connect(qApp, &QCoreApplication::aboutToQuit, qApp, []() { r36sDeskPlacesSave(); });
+        qApp->installEventFilter(new R36SDesktopSwitcher(win));
+        qApp->installEventFilter(new R36SPointerHider(win));   // R36S: pointer hides when not in use
     }
-};
+    // ===== end R36S desktops =====
 
-// Called once from the MainWindow constructor
-void r36sDesktopsInstall(QMainWindow *win)
-{
-    r36sDeskMain = win;
-    QObject::connect(win, &QObject::destroyed, []() { delete r36sDeskOverlay.data(); });
-    qApp->installEventFilter(new R36SDesktopSwitcher(win));
-    qApp->installEventFilter(new R36SPointerHider(win));   // R36S: pointer hides when not in use
-}
-// ===== end R36S desktops =====
 // R36S: called from a map window's "Send To ... Graph" menu (menu_actions.cpp).
 // mode 0 = 2D/3D, 1 = X axis, 2 = Y axis. z[row][col] uses row = Y step, col = X step.
 // Replaces whatever graph was there and switches to desktop 3 (2D / 3D).
