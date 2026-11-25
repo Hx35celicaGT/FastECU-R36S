@@ -80,8 +80,6 @@ if [ -n "$1" ]; then show_screen fastecu-starting; else show_screen working; fi
 # A USB transfer left on (power-off, crash in Tune Manager's Data Transfer): save it back and
 # give the port back to the OBD cable before FastECU starts
 [ -f "$PKG/fastecu-transfer.sh" ] && sh "$PKG/fastecu-transfer.sh" finish
- 
-  Save, then:   bash -n ~/FastECU-pc/r36s/FastECU.sh && echo OK
 # ---------- settings ----------
 # Settings, ECU definitions and datalogs stay on the card, next to the program,
 # so testers can reach them from a PC.
@@ -155,7 +153,8 @@ echo "=== end USB check"
 
 echo "Running from: $APPDIR"
 echo "----"
-
+# Lockup fix 2026-11-20: hold the CPU at 1008 MHz (no 1416, no speed switching).
+for p in /sys/devices/system/cpu/cpufreq/policy*; do echo 1008000 > $p/scaling_max_freq; echo 1008000 > $p/scaling_min_freq; done
 # ---------- run ----------
 # Gamepad -> mouse/keyboard (hands off the sticks for the first second)
 run "$APPDIR/gamepad_mouse" --device "$GAMEPAD_DEV" --speed 550 &
