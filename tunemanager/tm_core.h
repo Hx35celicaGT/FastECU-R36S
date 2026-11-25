@@ -7,6 +7,7 @@
 #include <QStringList>
 #include <QList>
 #include <QMap>
+#include <QDateTime>
 
 // One flash method from protocols.cfg, as in FastECU's "Select protocol" window
 struct TmProtocol
@@ -85,6 +86,21 @@ public:
     QString loggerAbs(const QString &stored) const;   // car.ini value -> full path ("" stays "")
     QString loggerStored(const QString &abs) const;   // full path -> car.ini value (relative if inside FastECU-Files)
     static QString safeName(const QString &name);
+
+    // ---- Send zip / Receive zip (the whole car folder, one file to email) ----
+    // In the zip: everything in the car's folder under "<car>/", except definitions/ (Definitions
+    // transfer), export/ + import/ (the zips themselves) and PC-only files (pc_windows.txt).
+    QStringList zipFilesOf(const QString &car) const;           // relative paths that go in
+    bool sendZip(const QString &car, QString *zipPath, QString *err) const;   // -> <car>/export/<car>_<date>.zip
+    // What a zip holds: the car it is ("" + *err = not a car zip), files, newest file date
+    bool peekZip(const QString &zip, QString *car, int *files, QDateTime *newest, QString *err) const;
+    // Receive: the car's folder becomes exactly the zip (definitions/, export/, import/ kept).
+    // The old folder goes to the Recycle-Bin in one piece; the zip is kept in the car's import/.
+    // If it is the active car, its FastECU settings are applied again. *notes = warnings to show.
+    bool receiveZip(const QString &zip, QString *car, QStringList *notes, QString *err);
+    QString incomingDir() const { return tmDir() + "/.incoming"; }   // zips from the R36S drive
+    QStringList incomingZips() const;
+    QString recycle(const QString &path) const;    // -> Recycle-Bin/<date>/<same path>; "" = failed
 
 private:
     QString m_root;

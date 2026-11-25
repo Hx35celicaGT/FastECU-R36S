@@ -12,6 +12,8 @@
 # v2 2026-11-23: "Working..." / "Loading Tune Files" / "Starting FastECU" screens in the black gaps
 #                 (FastECU-R36S/wait/*.fb), no key echo text after closing, menu sort name kept
 # v3 2026-11-23: console keyboard switched off (app/vtkbd) - no button-press text in the gaps
+# v4 2026-11-25: Data Transfer inside Tune Manager (FastECU-R36S/fastecu-transfer.sh); a transfer
+#                 left on by a power-off / crash is finished (saved back) before and after
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG="$HERE/FastECU-R36S"
@@ -130,6 +132,9 @@ LAST_SCREEN=tm-loading
 trap 'printf "\033c\033[?25l" > "$CON" 2>/dev/null; stty -F "$CON" -echo 2>/dev/null; VTKBD; show_screen "$LAST_SCREEN"; sync; [ "$RESTART_MENU" = 1 ] && systemctl start essway.service' EXIT
 sleep 1
 
+# A transfer left on (power-off, crash): save it back before anything else
+TRANSFER="$PKG/fastecu-transfer.sh"
+[ -f "$TRANSFER" ] && sh "$TRANSFER" finish
 export QT_PLUGIN_PATH="$APPDIR/plugins"
 unset QT_QPA_PLATFORM_PLUGIN_PATH LD_LIBRARY_PATH LD_PRELOAD
 export QT_QPA_PLATFORM=linuxfb
@@ -148,7 +153,7 @@ run "$APPDIR/gamepad_mouse" --device "$GAMEPAD_DEV" --speed 550 &
 GP=$!
 sleep 1
 cd "$APPDIR" || exit 1
-run "$TM" --r36s --files "$FILES" --open-file "$OPEN" &
+run "$TM" --r36s --files "$FILES" --open-file "$OPEN" --transfer-script "$TRANSFER" &
 T=$!
 # Tune Manager closed (Use / Open in FastECU / Quit), or SELECT + START held = emergency exit
 wait -n $GP $T
@@ -156,7 +161,9 @@ kill $GP $T 2>/dev/null
 sleep 1
 kill -9 $T 2>/dev/null
 wait 2>/dev/null
-
+# Tune Manager stopped in the middle of a transfer (SELECT + START): turn it off, save it back
+[ -f "$TRANSFER" ] && sh "$TRANSFER" finish
+ 
 AFTER="$(run "$TM" --files "$FILES" --active 2>/dev/null)"
 echo "Active after: '${AFTER}'"
 set_menu_picture "$AFTER"

@@ -1,6 +1,8 @@
 #include "tm_core.h"
+#include "tm_zip.h"
 
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QSaveFile>
@@ -708,4 +710,205 @@ QString TmCore::filesDirForLaunch(QString *note)
         if (note) *note = "Tune Manager: car \"" + active + "\" not found. " + err;
     }
     return m_root;
+}
+
+
+// ---------------------------------------------------------------- Send zip / Receive zip
+
+// Top-level parts of a car folder that never go in the zip
+static bool tmZipSkipped(const QString &rel)
+{
+    const QString top = rel.section('/', 0, 0);
+    return top == "definitions" || top == "export" || top == "import" || top == "pc_windows.txt"
+        || top.startsWith(".");
+}
+
+QStringList TmCore::zipFilesOf(const QString &car) const
+{
+    QStringList out;
+    const QDir base(carDir(car));
+    QDirIterator it(base.absolutePath(), QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext())
+    {
+        const QString rel = base.relativeFilePath(it.next());
+        if (!tmZipSkipped(rel))
+            out << rel;
+    }
+    out.sort(Qt::CaseInsensitive);
+    return out;
+}
+
+bool TmCore::sendZip(const QString &car, QString *zipPath, QString *err) const
+{
+    if (car.isEmpty() || !QFileInfo::exists(carDir(car) + "/car.ini"))
+    {
+        if (err) *err = "Pick a car first (None has no zip).";
+        return false;
+    }
+    const QString dir = carDir(car) + "/export";
+    QDir().mkpath(dir);
+    QString path = dir + "/" + car + "_" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + ".zip";
+    for (int n = 2; QFileInfo::exists(path); n++)
+        path = dir + "/" + car + "_" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + "_" + QString::number(n) + ".zip";
+    if (!TmZip::write(path, carDir(car), zipFilesOf(car), car + "/", err))
+        return false;
+    if (zipPath) *zipPath = path;
+    return true;
+}
+
+// The car a zip holds: "<car>/car.ini" inside (made by Send zip), or car.ini at the top
+// (someone zipped the folder's contents): then the name comes from the zip's file name.
+static QString tmZipCarPrefix(const QList<TmZipEntry> &entries, const QString &zip, QString *car)
+{
+    for (const TmZipEntry &e : entries)
+    {
+        const QString n = QString(e.name).replace('\\', '/');
+        if (n.count('/') == 1 && n.endsWith("/car.ini", Qt::CaseInsensitive))
+        {
+            *car = n.section('/', 0, 0);
+            return *car + "/";
+        }
+    }
+    for (const TmZipEntry &e : entries)
+        if (e.name.compare("car.ini", Qt::CaseInsensitive) == 0)
+        {
+            QString base = QFileInfo(zip).completeBaseName();
+            base.remove(QRegularExpression("_\\d{4}-\\d\\d-\\d\\d_\\d\\dh\\d\\d(_\\d+)?$"));   // "<car>_<date>"
+            *car = base;
+            return QString();
+        }
+    car->clear();
+    return QString();
+}
+
+bool TmCore::peekZip(const QString &zip, QString *car, int *files, QDateTime *newest, QString *err) const
+{
+    QList<TmZipEntry> entries;
+    if (!TmZip::list(zip, entries, err))
+        return false;
+    QString name;
+    const QString prefix = tmZipCarPrefix(entries, zip, &name);
+    if (name.isEmpty())
+    {
+        if (err) *err = QFileInfo(zip).fileName() + " is not a car zip (no car.ini in it). Make it with Send zip.";
+        return false;
+    }
+    int n = 0;
+    QDateTime last;
+    for (const TmZipEntry &e : entries)
+        if (!e.isDir() && e.name.startsWith(prefix))
+        {
+            n++;
+            if (!last.isValid() || e.modified > last)
+                last = e.modified;
+        }
+    if (car) *car = safeName(name);
+    if (files) *files = n;
+    if (newest) *newest = last;
+    return true;
+}
+
+QString TmCore::recycle(const QString &path) const
+{
+    const QString rel = QDir(m_root).relativeFilePath(path);
+    const QString dest = m_root + "/Recycle-Bin/" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HHmmss") + "/" + rel;
+    QDir().mkpath(QFileInfo(dest).absolutePath());
+    return QFile::rename(path, dest) ? dest : QString();
+}
+
+QStringList TmCore::incomingZips() const
+{
+    QStringList out;
+    for (const QFileInfo &fi : QDir(incomingDir()).entryInfoList(QStringList() << "*.zip" << "*.ZIP", QDir::Files, QDir::Time))
+        out << fi.absoluteFilePath();
+    return out;
+}
+
+bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes, QString *err)
+{
+    QList<TmZipEntry> entries;
+    if (!TmZip::list(zip, entries, err))
+        return false;
+    QString zipCar;
+    const QString prefix = tmZipCarPrefix(entries, zip, &zipCar);
+    const QString car = safeName(zipCar);
+    if (car.isEmpty())
+    {
+        if (err) *err = QFileInfo(zip).fileName() + " is not a car zip (no car.ini in it). Make it with Send zip.";
+        return false;
+    }
+    // Unpack next to the cars first: the car is only replaced once everything unpacked fine
+    const QString tmp = tmDir() + "/.receiving";
+    QDir(tmp).removeRecursively();
+    QDir().mkpath(tmp);
+    if (!TmZip::extractAll(zip, tmp, prefix, err))
+    {
+        QDir(tmp).removeRecursively();
+        return false;
+    }
+    // Nothing from the zip under definitions/ export/ import/ (definitions travel on their own)
+    for (const char *sub : { "definitions", "export", "import" })
+        QDir(tmp + "/" + sub).removeRecursively();
+    const QString dir = carDir(car);
+    const bool existed = QFileInfo::exists(dir);
+    if (existed)
+    {
+        // Kept from the car as it is: its own definitions, its export/ and import/ folders
+        for (const char *sub : { "definitions", "export", "import" })
+            if (QFileInfo::exists(dir + "/" + sub) && !QFile::rename(dir + "/" + sub, tmp + "/" + sub))
+            {
+                if (err) *err = QString("Could not move %1/%2").arg(dir, sub);
+                return false;
+            }
+        if (recycle(dir).isEmpty())
+        {
+            if (err) *err = "Could not move the old " + car + " folder to the Recycle-Bin.";
+            return false;
+        }
+    }
+    if (!QFile::rename(tmp, dir))
+    {
+        if (err) *err = "Could not put the new " + car + " folder in place (" + tmp + ").";
+        return false;
+    }
+    for (const char *sub : { "roms", "datalogs", "log_setups", "import", "export" })
+        QDir().mkpath(dir + "/" + sub);
+    // Keep the zip with the car (it is the record of what came in)
+    const QString kept = dir + "/import/" + QFileInfo(zip).fileName();
+    if (QFileInfo(zip).absoluteFilePath() != QFileInfo(kept).absoluteFilePath())
+    {
+        QFile::remove(kept);
+        if (zip.startsWith(incomingDir()))
+            QFile::rename(zip, kept);
+        else
+            QFile::copy(zip, kept);
+    }
+    if (carOut) *carOut = car;
+
+    // What the other side needs that isn't here (definitions travel on their own)
+    TmCar c;
+    if (notes && loadCar(car, c))
+    {
+        if (c.loggerSource != "default" && !QFileInfo::exists(loggerPath(c)))
+            *notes << "Logger file not found here: " + (c.loggerName.isEmpty() ? c.loggerFile : c.loggerName)
+                      + " - send it with the Definitions transfer.";
+        if (c.defFormat == "romraider")
+            for (const QString &f : c.romraiderFiles)
+                if (!QFileInfo::exists(romraiderDir(c) + "/" + f))
+                    *notes << "RomRaider definition not found here: " + f + " - send it with the Definitions transfer.";
+        if (c.defSource == "own" && !QFileInfo::exists(dir + "/definitions"))
+            *notes << "This car uses its own copy of the definitions: send them with the Definitions transfer.";
+        if (!c.protocol.isEmpty() && protocolId(c) < 0)
+            *notes << "Protocol " + c.protocol + " is not in this FastECU's list: FastECU keeps its own setting.";
+    }
+    if (existed && notes)
+        *notes << "The old " + car + " folder is in the Recycle-Bin.";
+    // The active car: its FastECU settings again (protocol, folders, logger may have changed)
+    if (car == activeCar())
+    {
+        QString e2;
+        if (!use(car, &e2) && notes)
+            *notes << "FastECU settings not applied: " + e2;
+    }
+    return true;
 }

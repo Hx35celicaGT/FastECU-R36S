@@ -30,6 +30,8 @@ public:
     // R36S: full screen, D-pad friendly; Use / Open in FastECU end Tune Manager (the launcher
     // script does the menu picture + name, or starts FastECU with the ROM written to openRomFile)
     void setR36s(const QString &openRomFile);
+    // R36S: FastECU-R36S/fastecu-transfer.sh -> the Data Transfer button
+    void setTransferScript(const QString &script);
 
 private:
     TmCore *core;
@@ -37,6 +39,8 @@ private:
     QListWidget *carList;
     QLabel *details;
     QPushButton *newBtn, *editBtn, *useBtn, *folderBtn;
+    QPushButton *sendZipBtn, *recvZipBtn, *transferBtn;
+    QString transferScript;
     QLabel *hintLabel;
     QHBoxLayout *btnRow;
     bool r36s = false;
@@ -57,6 +61,12 @@ private:
     void editCar();
     void useCar();
     void openFolder();
+    // Send zip / Receive zip (PC buttons; on the R36S inside Data Transfer)
+    void sendZip();
+    void receiveZip();
+    bool loadZip(const QString &zip);       // asks, then the car becomes the zip
+    void dataTransfer();                    // R36S
+    void checkIncoming();                   // zips left by the R36S drive: ask to load them
     QWidget *makeFileTab(QTreeWidget *&list, const QString &sub, const QString &filter);
     void fillFiles(QTreeWidget *list, const QString &sub, const QString &filter);
     void addFiles(QTreeWidget *list, const QString &sub, const QString &filter);

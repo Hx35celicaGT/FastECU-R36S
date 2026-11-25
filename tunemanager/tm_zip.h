@@ -1,0 +1,35 @@
+// Tune Manager - small zip writer / reader (zlib), for Send zip / Receive zip.
+// Writes normal zip files (deflate, UTF-8 names) that phones, Windows, Mac and Linux open.
+// Reads stored and deflated entries (what those make). No zip64: files under 4 GB.
+#pragma once
+
+#include <QString>
+#include <QStringList>
+#include <QList>
+#include <QDateTime>
+
+struct TmZipEntry
+{
+    QString name;            // path inside the zip, '/' separated ("Forester/roms/x.bin")
+    quint32 crc = 0;
+    quint32 packedSize = 0, size = 0;
+    quint16 method = 0;      // 0 = stored, 8 = deflate
+    quint32 localOffset = 0;
+    QDateTime modified;
+    bool isDir() const { return name.endsWith('/'); }
+};
+
+namespace TmZip
+{
+    // Zip the files (paths relative to baseDir) into zipPath, each stored as prefix + relative path.
+    // Keeps each file's date. false + *err on failure (a half-written zip is removed).
+    bool write(const QString &zipPath, const QString &baseDir, const QStringList &relFiles,
+               const QString &prefix, QString *err);
+
+    // The zip's entries (central directory). false + *err if it isn't a zip this can read.
+    bool list(const QString &zipPath, QList<TmZipEntry> &out, QString *err);
+
+    // Unpack every file entry under destDir (names checked: nothing outside destDir).
+    // stripPrefix is taken off the front of each name first ("" = keep).
+    bool extractAll(const QString &zipPath, const QString &destDir, const QString &stripPrefix, QString *err);
+}

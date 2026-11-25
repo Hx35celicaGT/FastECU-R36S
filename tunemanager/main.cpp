@@ -8,7 +8,11 @@
 //   tunemanager --list                  list cars, active one marked
 //   tunemanager --open <rom.bin>        start FastECU with that ROM open (FastECU must be closed)
 //   tunemanager --active                print the active car ("" = None)
-//   tunemanager --r36s [--open-file F]  R36S: full screen, D-pad; Open in FastECU writes the ROM to F
+//   tunemanager --r36s [--open-file F] [--transfer-script S]
+//                                       R36S: full screen, D-pad; Open in FastECU writes the ROM to F;
+//                                       S = FastECU-R36S/fastecu-transfer.sh (Data Transfer button)
+//   tunemanager --send-zip "<car>"      the car as one zip (in <car>/export/), prints its path
+//   tunemanager --receive-zip <zip>     the car becomes the zip (old folder to the Recycle-Bin)
 //
 // Options:  --files <FastECU-Files folder>   (default: $FASTECU_FILES_ROOT, else ~/FastECU-Files)
 //           --cfg <fastecu.cfg>               (default: newest ~/.config/FastECU/<version>/config/fastecu.cfg)
@@ -24,7 +28,7 @@
 
 int main(int argc, char *argv[])
 {
-    QString files, cfg, use, mode, openFile;
+    QString files, cfg, use, mode, openFile, transferScript;
     bool r36s = false;
     for (int i = 1; i < argc; i++)
     {
@@ -37,6 +41,9 @@ int main(int argc, char *argv[])
         else if (a == "--active") mode = "active";
         else if (a == "--r36s") r36s = true;
         else if (a == "--open-file" && i + 1 < argc) openFile = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--transfer-script" && i + 1 < argc) transferScript = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--send-zip" && i + 1 < argc) { mode = "send-zip"; use = QString::fromLocal8Bit(argv[++i]); }
+        else if (a == "--receive-zip" && i + 1 < argc) { mode = "receive-zip"; use = QString::fromLocal8Bit(argv[++i]); }
         else if (a == "--open" && i + 1 < argc) { mode = "open"; use = QString::fromLocal8Bit(argv[++i]); }
     }
     if (files.isEmpty())
@@ -88,6 +95,31 @@ int main(int argc, char *argv[])
             printf("FastECU started (%s)\n", qPrintable(how));
             return 0;
         }
+        if (mode == "send-zip")
+        {
+            QString zip;
+            if (!core.sendZip(use, &zip, &err))
+            {
+                fprintf(stderr, "tunemanager: %s\n", qPrintable(err));
+                return 1;
+            }
+            printf("%s\n", qPrintable(zip));
+            return 0;
+        }
+        if (mode == "receive-zip")
+        {
+            QString car;
+            QStringList notes;
+            if (!core.receiveZip(use, &car, &notes, &err))
+            {
+                fprintf(stderr, "tunemanager: %s\n", qPrintable(err));
+                return 1;
+            }
+            printf("%s loaded from the zip\n", qPrintable(car));
+            for (const QString &n : notes)
+                printf("  %s\n", qPrintable(n));
+            return 0;
+        }
         if (mode == "use")
         {
             QString car = (use.compare("none", Qt::CaseInsensitive) == 0) ? QString() : use;
@@ -114,6 +146,8 @@ int main(int argc, char *argv[])
     if (r36s)
     {
         w.setR36s(openFile);
+        if (!transferScript.isEmpty())
+            w.setTransferScript(transferScript);
         w.showFullScreen();
     }
     else

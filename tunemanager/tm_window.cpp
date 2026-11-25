@@ -1,4 +1,5 @@
 #include "tm_window.h"
+#include "tm_transfer.h"
 
 #include <QApplication>
 #include <QLabel>
@@ -217,8 +218,17 @@ TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
     editBtn = new QPushButton("Edit car...");
     useBtn = new QPushButton("Use this car");
     folderBtn = new QPushButton("Open folder");
+    sendZipBtn = new QPushButton("Send zip...");
+    sendZipBtn->setToolTip("The whole car as one zip (every ROM, log, note, FastECU setup; not definitions), to email");
+    recvZipBtn = new QPushButton("Receive zip...");
+    recvZipBtn->setToolTip("A car zip from Send zip: the car becomes exactly what is in it (old one to the Recycle-Bin)");
+    transferBtn = new QPushButton("Data Transfer");
+    transferBtn->hide();                  // R36S only (setTransferScript)
     btns->addWidget(newBtn);
     btns->addWidget(editBtn);
+    btns->addWidget(sendZipBtn);
+    btns->addWidget(recvZipBtn);
+    btns->addWidget(transferBtn);
     btns->addStretch();
     btns->addWidget(folderBtn);
     btns->addWidget(useBtn);
@@ -234,6 +244,9 @@ TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
     connect(editBtn, &QPushButton::clicked, this, [this]() { editCar(); });
     connect(useBtn, &QPushButton::clicked, this, [this]() { useCar(); });
     connect(folderBtn, &QPushButton::clicked, this, [this]() { openFolder(); });
+    connect(sendZipBtn, &QPushButton::clicked, this, [this]() { sendZip(); });
+    connect(recvZipBtn, &QPushButton::clicked, this, [this]() { receiveZip(); });
+    connect(transferBtn, &QPushButton::clicked, this, [this]() { dataTransfer(); });
 
     resize(780, 480);
     refresh(core->activeCar());
@@ -273,6 +286,7 @@ void TmWindow::showDetails()
     const QString car = selectedCar();
     const bool isActive = (car == core->activeCar());
     editBtn->setEnabled(!car.isEmpty());
+    sendZipBtn->setEnabled(!car.isEmpty());
     useBtn->setText(car.isEmpty() ? "Use None" : "Use this car");
     useBtn->setEnabled(!isActive);
     tabs->setTabEnabled(1, !car.isEmpty());
@@ -441,6 +455,138 @@ void TmWindow::openFolder()
 {
     const QString car = selectedCar();
     QDesktopServices::openUrl(QUrl::fromLocalFile(car.isEmpty() ? core->filesRoot() : core->carDir(car)));
+}
+
+// ---------------------------------------------------------------- Send zip / Receive zip
+
+// PC: the selected car -> <car>/export/<car>_<date>.zip
+void TmWindow::sendZip()
+{
+    const QString car = selectedCar();
+    if (car.isEmpty())
+        return;
+    saveNotes();
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QString zip, err;
+    const bool ok = core->sendZip(car, &zip, &err);
+    QApplication::restoreOverrideCursor();
+    if (!ok)
+    {
+        QMessageBox::warning(this, "Send zip", err);
+        return;
+    }
+    const double mb = QFileInfo(zip).size() / 1048576.0;
+    QMessageBox box(QMessageBox::Information, "Send zip",
+                    QString("%1  (%2 MB, %3 files)\n\nin %4\n\nEverything in the car's folder: ROMs, logs, notes, "
+                            "car settings and FastECU's logging / CSV setup. Not definitions.%5")
+                        .arg(QFileInfo(zip).fileName()).arg(mb, 0, 'f', 1).arg(core->zipFilesOf(car).size())
+                        .arg(QFileInfo(zip).absolutePath())
+                        .arg(mb > 24 ? QString("\n\nOver about 25 MB is too big for most email: use a share link.") : QString()),
+                    QMessageBox::Ok, this);
+    QPushButton *open = box.addButton("Open folder", QMessageBox::ActionRole);
+    box.exec();
+    if (box.clickedButton() == open)
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(zip).absolutePath()));
+}
+
+// PC: pick a zip (Downloads first)
+void TmWindow::receiveZip()
+{
+    QString start = QDir::homePath() + "/Downloads";
+    if (!QFileInfo::exists(start))
+        start = QDir::homePath();
+    const QStringList f = tmPickFiles(this, "Receive zip", start, "Car zips (*.zip *.ZIP)", false);
+    if (!f.isEmpty())
+        loadZip(f.first());
+}
+
+bool TmWindow::loadZip(const QString &zip)
+{
+    QString car, err;
+    int files = 0;
+    QDateTime newest;
+    if (!core->peekZip(zip, &car, &files, &newest, &err))
+    {
+        QMessageBox::warning(this, "Receive zip", err);
+        return false;
+    }
+    const bool exists = core->cars().contains(car);
+    const bool active = car == core->activeCar();
+    QString q = QString("%1\n\nCar: %2   (%3 files, newest %4)\n\n").arg(QFileInfo(zip).fileName(), car)
+                    .arg(files).arg(newest.toString("yyyy-MM-dd hh:mm"));
+    if (exists)
+        q += car + " becomes exactly what is in the zip: anything not in it is removed. "
+             "The old " + car + " folder goes to the Recycle-Bin. Its definitions stay.";
+    else
+        q += "New car: " + car + ".";
+    if (active)
+        q += "\n\n" + car + " is the active car: FastECU's settings for it are applied again.";
+    q += "\n\nY (Enter) = Load it    B (Esc) = No";
+    QMessageBox ask(QMessageBox::Question, "Receive zip", q, QMessageBox::Yes | QMessageBox::No, this);
+    ask.setDefaultButton(QMessageBox::Yes);
+    if (ask.exec() != QMessageBox::Yes)
+        return false;
+    if (active && !r36s && core->fastEcuRunning())
+    {
+        QMessageBox::warning(this, "Receive zip", "FastECU is running. Close FastECU first, then receive.");
+        return false;
+    }
+    // The note editor must not save the old note over the new one
+    if (notesCar == car)
+    {
+        notesEdit->document()->setModified(false);
+        notesCar.clear();
+    }
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QStringList notes;
+    const bool ok = core->receiveZip(zip, &car, &notes, &err);
+    QApplication::restoreOverrideCursor();
+    if (!ok)
+    {
+        QMessageBox::warning(this, "Receive zip", "Not loaded:\n" + err);
+        refresh(selectedCar());
+        return false;
+    }
+    refresh(car);
+    QMessageBox::information(this, "Receive zip", car + " loaded from the zip." +
+                             (notes.isEmpty() ? QString() : "\n\n- " + notes.join("\n- ")));
+    return true;
+}
+
+// R36S: zips the drive left behind (Receive zip, or a power-off during it)
+void TmWindow::checkIncoming()
+{
+    for (const QString &zip : core->incomingZips())
+    {
+        if (!loadZip(zip) && QFileInfo::exists(zip))
+        {
+            // Not loaded: keep it out of the way (asked once), in the Recycle-Bin
+            core->recycle(zip);
+        }
+    }
+}
+
+void TmWindow::setTransferScript(const QString &script)
+{
+    transferScript = script;
+    transferBtn->setVisible(!script.isEmpty());
+    sendZipBtn->hide();             // on the R36S they are in Data Transfer
+    recvZipBtn->hide();
+    QTimer::singleShot(300, this, [this]() { checkIncoming(); });
+}
+
+void TmWindow::dataTransfer()
+{
+    TmTransferDialog dlg(core, transferScript, [this]() { saveNotes(); }, this);
+    dlg.exec();
+    if (dlg.changedFiles)
+    {
+        // Files may have come back from the drive: read the car (and its note) again
+        notesEdit->document()->setModified(false);
+        notesCar.clear();
+        refresh(selectedCar());
+    }
+    checkIncoming();
 }
 
 // ---------------------------------------------------------------- Tunes / Logs tabs
