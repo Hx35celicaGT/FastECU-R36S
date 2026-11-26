@@ -84,6 +84,7 @@ SOURCES += \
     hexedit/qhexedit/qhexedit.cpp \
     hexedit/searchdialog.cpp \
     log_operations_ssm.cpp \
+    r36s_dyno.cpp \
     logbox.cpp \
     logvalues.cpp \
     main.cpp \
@@ -144,6 +145,7 @@ SOURCES += \
 
 HEADERS += \
     calibration_maps.h \
+    r36s_dyno.h \    
     calibration_treewidget.h \
     cipher.h \
     dataterminal.h \

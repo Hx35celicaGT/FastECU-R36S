@@ -5,6 +5,7 @@
 #include "serial_port_actions.h"
 #include <cmath>
 #include <cstring>
+#include "r36s_dyno.h"      // R36S: dyno core (HP / torque from logs)
 #include <functional>
 
 // ===== R36S: correct math for logged values =====
