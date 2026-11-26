@@ -81,6 +81,33 @@ static bool writeText(const QString &path, const QString &text)
 
 static QString arrows(const QString &v) { return "<  " + v + "  >"; }
 
+// Arch R keeps the volume and brightness it puts back at power-on in system.cfg
+// (display.brightness=50, audio.volume=34: percent). Settings writes its value there too, so the
+// next power-on keeps it. No such file (another OS): nothing is kept, as before.
+static void saveSystemValue(const QString &key, int value)
+{
+    const QString f = envOr("R36S_SYSTEM_CFG", "/storage/.config/system/configs/system.cfg");
+    const QString text = readText(f);
+    if (text.isEmpty())
+        return;
+    QStringList lines = text.split('\n');
+    const QString line = key + "=" + QString::number(value);
+    bool found = false;
+    for (QString &l : lines)
+        if (l.startsWith(key + "="))
+        {
+            l = line;
+            found = true;
+        }
+    if (!found)
+        lines << line;
+    if (writeText(f + ".tmp", lines.join('\n') + "\n"))
+    {
+        QFile::remove(f);
+        QFile::rename(f + ".tmp", f);
+    }
+}
+
 // Time zones offered (the unit's own zone is added if it isn't one of these)
 static const char *ZONES[] = {
     "America/St_Johns", "America/Halifax", "America/Toronto", "America/New_York", "America/Winnipeg",
@@ -253,7 +280,8 @@ void TmSettingsDialog::build()
         [this]() { return volume < 0 ? QString("not available") : arrows(QString::number(volume) + "%"); },
         [this](int d) { if (volume >= 0) setVolume(qBound(0, volume + 5 * d, 100)); },
         nullptr,
-        [this]() { return QString("Sound volume (the same one the volume buttons change). Left / Right: 5% steps."); });
+        [this]() { return QString("Sound volume (the same one the volume buttons change). Left / Right: 5% steps. "
+                                  "Kept after a restart."); });
     addRow("Test sound", nullptr, nullptr, [this]() { testSound(); },
         [this]() { return QString("Y: play a short sound at this volume."); });
 
@@ -262,7 +290,8 @@ void TmSettingsDialog::build()
         [this]() { return blMax <= 0 ? QString("not available") : arrows(QString::number(qRound(blNow * 100.0 / blMax)) + "%"); },
         [this](int d) { if (blMax > 0) setBrightness(qBound(5, qRound(blNow * 100.0 / blMax) + 5 * d, 100)); },
         nullptr,
-        [this]() { return QString("Left / Right: 5% steps (not below 5%, so the screen never goes dark)."); });
+        [this]() { return QString("Left / Right: 5% steps (not below 5%, so the screen never goes dark). "
+                                  "Kept after a restart."); });
 
     // Menu music
     addRow("Menu music",
@@ -706,6 +735,8 @@ void TmSettingsDialog::setVolume(int pct)
     if (pct > 0)
         runCmd("amixer", QStringList() << "-q" << "sset" << "Master" << "unmute", nullptr, 3000);   // no switch on some units: ignored
     readVolume();
+    if (volume >= 0)
+        saveSystemValue("audio.volume", volume);          // kept at the next power-on
 }
 
 void TmSettingsDialog::testSound()
@@ -762,6 +793,7 @@ void TmSettingsDialog::setBrightness(int pct)
     if (!writeText(blDir + "/brightness", QString::number(v) + "\n"))
         message = "Could not change the brightness (" + blDir + "/brightness).";
     blNow = readText(blDir + "/brightness").toInt();
+    saveSystemValue("display.brightness", qRound(blNow * 100.0 / blMax));   // kept at the next power-on
 }
 
 // ---------------------------------------------------------------- menu music

@@ -11,6 +11,7 @@
 //
 // Test hooks (environment): R36S_SYS (default /sys), R36S_ES_SETTINGS (EmulationStation's
 // es_settings.cfg), R36S_MUSIC (/storage/roms/music), R36S_OS_RELEASE (/etc/os-release),
+// R36S_SYSTEM_CFG (Arch R's system.cfg: audio.volume / display.brightness kept for power-on),
 // R36S_GAMEPAD (the stick's event device; default: the joystick in /proc/bus/input/devices),
 // R36S_FAKE_STICK (a text file "x y" read instead of the stick); amixer / aplay / mpv /
 // timedatectl / ip are found on PATH.
