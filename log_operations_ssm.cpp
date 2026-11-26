@@ -6103,6 +6103,59 @@ struct R36SCsvSlot { int g = 0; QRect box, head, plot; QList<int> ks; };
         return path;
     }
     // ===== end R36S CSV viewer "Open another CSV..." =====
+    // ===== R36S: dyno - Edit > Dyno pulls in this log (first look, before the dyno screen) =====
+static void r36sDynoReport(QWidget *parent, const R36SCsvData &d)
+{
+    r36sdyno::Log log;
+    for (const QString &name : d.names)
+        log.names.push_back(name.toStdString());
+    const int n = d.rows();
+    log.rows.assign(n, std::vector<double>(log.names.size(), 0.0));
+    for (int c = 0; c < (int)log.names.size() && c < d.cols.size(); c++)
+        for (int r = 0; r < n && r < d.cols.at(c).size(); r++)
+            log.rows[r][c] = d.cols.at(c).at(r);
+ 
+    const QString path = R36S_FILES_DIR + "dyno_setup.txt";
+    r36sdyno::Setup s;
+    const bool had = s.load(path.toStdString());
+    s.guessColumns(log.names);
+    if (!had)
+        s.save(path.toStdString());            // a starting file to edit (injectors, MAF scale ...)
+ 
+    std::vector<r36sdyno::Pull> pulls = r36sdyno::findPulls(log, s);
+    QString txt = QString("%1\n%2 rows, %3 full-throttle pull(s) (throttle >= %4%)\n")
+                      .arg(QFileInfo(d.path).fileName()).arg(n).arg(pulls.size()).arg(s.triggerPct);
+    if (s.colRpm.empty() || s.colThrottle.empty())
+        txt += "\nNo RPM or throttle column found: set col_rpm / col_throttle in dyno_setup.txt\n";
+    for (size_t k = 0; k < pulls.size(); k++)
+    {
+        const r36sdyno::Pull &p = pulls[k];
+        txt += QString("\nPull %1 of %2:  %3 - %4 RPM\n").arg(k + 1).arg(pulls.size())
+                   .arg(p.rpmLo, 0, 'f', 0).arg(p.rpmHi, 0, 'f', 0);
+        if (!p.note.empty())
+            txt += "  (" + QString::fromStdString(p.note) + ")\n";
+        for (int m = 0; m < r36sdyno::N_METHODS; m++)
+        {
+            if (!p.has[m])
+                continue;
+            double hp = 0, hpR = 0, tq = 0, tqR = 0;
+            bool atMax = false;
+            for (const r36sdyno::Point &pt : p.pts)
+            {
+                if (pt.hp[m] > hp) { hp = pt.hp[m]; hpR = pt.rpm; }
+                if (pt.tq[m] > tq) { tq = pt.tq[m]; tqR = pt.rpm; }
+                atMax = atMax || pt.mafAtMax;
+            }
+            txt += QString("  %1:  %2 HP @ %3,  %4 ft-lb @ %5%6\n")
+                       .arg(r36sdyno::methodName(m)).arg(hp, 0, 'f', 0).arg(hpR, 0, 'f', 0)
+                       .arg(tq, 0, 'f', 0).arg(tqR, 0, 'f', 0)
+                       .arg(m == r36sdyno::AIRFLOW && atMax ? "  (MAF at max in part)" : "");
+        }
+        txt += "  " + QString::fromStdString(r36sdyno::hpLabel(s, s.mainMethod)) + "\n";
+    }
+    txt += "\nSettings: " + path + (had ? "" : "  (new - edit injectors, fuel, MAF scale)");
+    QMessageBox::information(parent, "Dyno pulls", txt);
+}
 // ===== end R36S quick views =====
 class R36SCsvViewer : public QWidget
 {
@@ -6184,6 +6237,7 @@ public:
         // Edit > Table view / Table views..., and a table sent from a map
     void showTableCycle() { cycleTable(); }
     void showTableViews() { openTableViews(); }
+    void showDynoPulls() { r36sDynoReport(this, data()); }   // R36S: Edit > Dyno pulls in this log  
     void tableSent() { tableArrived(); }
     // Edit > Quick views... / Next quick view
     void showQuickViews() { openQuickViews(); }
@@ -8420,6 +8474,11 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
         edit->addSeparator();
         QAction *tableView = edit->addAction("Table view on / off   (FN+B)");
         QAction *tableViews = edit->addAction("Table views...");
+        QAction *dynoPulls = edit->addAction("Dyno pulls in this log...");
+        QObject::connect(dynoPulls, &QAction::triggered, dynoPulls, []() {
+            if (r36sCsvViewer)
+                r36sCsvViewer->showDynoPulls();
+        });        
         edit->addSeparator();
         QAction *quickViews = edit->addAction("Quick views...");
         QAction *nextView = edit->addAction("Next quick view   (FN+Y)");
