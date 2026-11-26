@@ -153,11 +153,18 @@ echo "=== end USB check"
 
 echo "Running from: $APPDIR"
 echo "----"
-# Lockup fix 2026-11-20: hold the CPU at 1008 MHz (no 1416, no speed switching).
-for p in /sys/devices/system/cpu/cpufreq/policy*; do echo 1008000 > $p/scaling_max_freq; echo 1008000 > $p/scaling_min_freq; done
+# CPU limit + pointer speed: Settings screen values (FastECU-R36S/r36s-settings.sh).
+# Default: CPU held at 1008 MHz (lockup fix 2026-11-20), pointer 550. No helper: the old fixed lock.
+SETTINGS="$PKG/r36s-settings.sh"
+if [ -f "$SETTINGS" ]; then
+    sh "$SETTINGS" cpu
+    POINTER_SPEED="$(sh "$SETTINGS" get pointer_speed)"
+else
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do echo 1008000 > $p/scaling_max_freq; echo 1008000 > $p/scaling_min_freq; done
+fi
 # ---------- run ----------
 # Gamepad -> mouse/keyboard (hands off the sticks for the first second)
-run "$APPDIR/gamepad_mouse" --device "$GAMEPAD_DEV" --speed 550 &
+run "$APPDIR/gamepad_mouse" --device "$GAMEPAD_DEV" --speed "${POINTER_SPEED:-550}" &
 GP=$!
 sleep 1
 

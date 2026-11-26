@@ -14,6 +14,8 @@
 # v3 2026-11-23: console keyboard switched off (app/vtkbd) - no button-press text in the gaps
 # v4 2026-11-25: Data Transfer inside Tune Manager (FastECU-R36S/fastecu-transfer.sh); a transfer
 #                 left on by a power-off / crash is finished (saved back) before and after
+# v5 2026-11-25: CPU limit + pointer speed from r36s-settings.sh; "TuneManager.sh settings" = Ports
+#                 menu Settings, "TuneManager.sh shutdown" = Ports menu Shut Down (Settings.sh, ShutDown.sh)
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG="$HERE/FastECU-R36S"
@@ -25,13 +27,15 @@ LOG="$PKG/tunemanager-debug.log"
 # because stopping the menu would also stop anything it started.
 if [ -z "${TM_DETACHED:-}" ]; then
     systemd-run --unit=tunemanager-r36s --collect --setenv=TM_DETACHED=1 \
-        /bin/bash "$HERE/$(basename "$0")" > "$PKG/tunemanager-start.log" 2>&1
+        /bin/bash "$HERE/$(basename "$0")" "$@" > "$PKG/tunemanager-start.log" 2>&1
     exit 0
 fi
 
 [ -f "$LOG" ] && mv -f "$LOG" "$LOG.old"
 exec >"$LOG" 2>&1
-echo "Tune Manager started $(date)"
+# "" = Tune Manager, settings = Ports menu "Settings" (Settings.sh), shutdown = "Shut Down" (ShutDown.sh)
+MODE="${1:-}"
+echo "Tune Manager started $(date)${MODE:+ ($MODE)}"
 
 if [ ! -f "$APPDIR/tunemanager" ]; then
     echo "FastECU-R36S/app/tunemanager not found."
@@ -149,11 +153,27 @@ GAMEPAD_DEV=$(awk '
 GAMEPAD_DEV="${GAMEPAD_DEV:-/dev/input/event3}"
 [ -e /dev/uinput ] || modprobe uinput
 
-run "$APPDIR/gamepad_mouse" --device "$GAMEPAD_DEV" --speed 550 &
+# CPU limit + pointer speed: Settings screen values (FastECU-R36S/r36s-settings.sh).
+# Default: CPU held at 1008 MHz (lockup fix 2026-11-20), pointer 550. No helper: the old fixed lock.
+SETTINGS="$PKG/r36s-settings.sh"
+if [ -f "$SETTINGS" ]; then
+    sh "$SETTINGS" cpu
+    POINTER_SPEED="$(sh "$SETTINGS" get pointer_speed)"
+else
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do echo 1008000 > $p/scaling_max_freq; echo 1008000 > $p/scaling_min_freq; done
+fi
+run "$APPDIR/gamepad_mouse" --device "$GAMEPAD_DEV" --speed "${POINTER_SPEED:-550}" &
 GP=$!
 sleep 1
 cd "$APPDIR" || exit 1
-run "$TM" --r36s --files "$FILES" --open-file "$OPEN" --transfer-script "$TRANSFER" &
+SHUTDOWN=/tmp/tunemanager-shutdown
+rm -f "$SHUTDOWN"
+[ -n "$MODE" ] && LAST_SCREEN=working     # Settings / Shut Down cancelled: "Working..." until the menu draws
+case "$MODE" in
+    settings) run "$TM" --r36s --files "$FILES" --settings "$PKG/r36s-settings.sh" & ;;
+    shutdown) run "$TM" --r36s --shutdown "$SHUTDOWN" & ;;
+    *)        run "$TM" --r36s --files "$FILES" --open-file "$OPEN" --transfer-script "$TRANSFER" & ;;
+esac
 T=$!
 # Tune Manager closed (Use / Open in FastECU / Quit), or SELECT + START held = emergency exit
 wait -n $GP $T
@@ -164,11 +184,27 @@ wait 2>/dev/null
 # Tune Manager stopped in the middle of a transfer (SELECT + START): turn it off, save it back
 [ -f "$TRANSFER" ] && sh "$TRANSFER" finish
  
-AFTER="$(run "$TM" --files "$FILES" --active 2>/dev/null)"
-echo "Active after: '${AFTER}'"
-set_menu_picture "$AFTER"
-set_menu_name "$AFTER"
+if [ -z "$MODE" ]; then
+    AFTER="$(run "$TM" --files "$FILES" --active 2>/dev/null)"
+    echo "Active after: '${AFTER}'"
+    set_menu_picture "$AFTER"
+    set_menu_name "$AFTER"
+fi
 sync
+ 
+# Shut Down answered yes: the transfer is already finished (above); note it, then power off
+# without restarting the menu. "Shutting down..." stays on the screen.
+if [ "$MODE" = shutdown ] && [ -s "$SHUTDOWN" ]; then
+    rm -f "$SHUTDOWN"
+    echo "Shut Down: powering off $(date)"
+    [ -f "$PKG/r36s-report.sh" ] && sh "$PKG/r36s-report.sh" event shutdown "Shut Down menu entry"
+    sync
+    RESTART_MENU=0
+    LAST_SCREEN=shutting-down
+    # 2 s after this script ends (systemd stops a plain background job together with this script)
+    systemd-run --on-active=2 --unit=fastecu-poweroff /usr/bin/systemctl poweroff || systemctl poweroff
+    exit 0
+fi
 
 if [ -s "$OPEN" ]; then
     ROM="$(cat "$OPEN")"

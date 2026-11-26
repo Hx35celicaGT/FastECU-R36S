@@ -13,6 +13,10 @@
 //                                       S = FastECU-R36S/fastecu-transfer.sh (Data Transfer button)
 //   tunemanager --send-zip "<car>"      the car as one zip (in <car>/export/), prints its path
 //   tunemanager --receive-zip <zip>     the car becomes the zip (old folder to the Recycle-Bin)
+//   tunemanager --r36s --settings <r36s-settings.sh>
+//                                       R36S: the Settings screen (Ports menu "Settings")
+//   tunemanager --r36s --shutdown <answer file>
+//                                       R36S: "Shut down the R36S?"; yes = writes "yes" to the file
 //
 // Options:  --files <FastECU-Files folder>   (default: $FASTECU_FILES_ROOT, else ~/FastECU-Files)
 //           --cfg <fastecu.cfg>               (default: newest ~/.config/FastECU/<version>/config/fastecu.cfg)
@@ -21,14 +25,16 @@
 #include <QCoreApplication>
 #include <QMessageBox>
 #include <QDir>
+#include <QScreen>
 #include <cstdio>
 #include <cstring>
 #include "tm_core.h"
 #include "tm_window.h"
+#include "tm_settings.h"
 
 int main(int argc, char *argv[])
 {
-    QString files, cfg, use, mode, openFile, transferScript;
+    QString files, cfg, use, mode, openFile, transferScript, settingsScript, shutdownFile;
     bool r36s = false;
     for (int i = 1; i < argc; i++)
     {
@@ -42,6 +48,8 @@ int main(int argc, char *argv[])
         else if (a == "--r36s") r36s = true;
         else if (a == "--open-file" && i + 1 < argc) openFile = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--transfer-script" && i + 1 < argc) transferScript = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--settings" && i + 1 < argc) settingsScript = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--shutdown" && i + 1 < argc) shutdownFile = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--send-zip" && i + 1 < argc) { mode = "send-zip"; use = QString::fromLocal8Bit(argv[++i]); }
         else if (a == "--receive-zip" && i + 1 < argc) { mode = "receive-zip"; use = QString::fromLocal8Bit(argv[++i]); }
         else if (a == "--open" && i + 1 < argc) { mode = "open"; use = QString::fromLocal8Bit(argv[++i]); }
@@ -135,9 +143,41 @@ int main(int argc, char *argv[])
 
     QApplication app(argc, argv);
     app.setApplicationName("Tune Manager");
+    if (!shutdownFile.isEmpty())                  // R36S: Ports menu "Shut Down"
+    {
+        TmShutdownScreen s(shutdownFile);
+        if (r36s)
+        {
+            if (QScreen *sc = QGuiApplication::primaryScreen())
+                s.setGeometry(sc->geometry());    // the whole 640x480 screen
+            s.showFullScreen();
+        }
+        else
+        {
+            s.resize(640, 480);
+            s.show();
+        }
+        s.setFocus();
+        return app.exec();
+    }
     TmCore core;
     QString err;
-    if (!core.init(files, cfg, &err))
+    const bool coreOk = core.init(files, cfg, &err);
+    if (!settingsScript.isEmpty())                // R36S: Ports menu "Settings" (works without a car setup too)
+    {
+        TmSettingsDialog s(settingsScript, coreOk ? &core : nullptr);
+        if (r36s)
+        {
+            if (QScreen *sc = QGuiApplication::primaryScreen())
+                s.setGeometry(sc->geometry());    // the whole 640x480 screen
+            s.showFullScreen();
+        }
+        else
+            s.resize(640, 480);
+        s.exec();
+        return 0;
+    }
+    if (!coreOk)
     {
         QMessageBox::critical(nullptr, "Tune Manager", err);
         return 1;

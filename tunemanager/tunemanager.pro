@@ -6,6 +6,6 @@ CONFIG += c++17
 TARGET = tunemanager
 TEMPLATE = app
 
-SOURCES += main.cpp tm_core.cpp tm_window.cpp tm_transfer.cpp tm_zip.cpp
-HEADERS += tm_core.h tm_window.h tm_transfer.h tm_zip.h
+SOURCES += main.cpp tm_core.cpp tm_window.cpp tm_transfer.cpp tm_zip.cpp tm_settings.cpp
+HEADERS += tm_core.h tm_window.h tm_transfer.h tm_zip.h tm_settings.h
 LIBS += -lz        # zip (Send zip / Receive zip)
