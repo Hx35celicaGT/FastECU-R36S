@@ -6156,6 +6156,279 @@ static void r36sDynoReport(QWidget *parent, const R36SCsvData &d)
     txt += "\nSettings: " + path + (had ? "" : "  (new - edit injectors, fuel, MAF scale)");
     QMessageBox::information(parent, "Dyno pulls", txt);
 }
+// ===== R36S: dyno view (Edit > Dyno view...) - first version, its own window =====
+#include <QDialog>
+#include <QPainter>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QScreen>
+#include <QGuiApplication>
+ 
+class R36SDynoView : public QDialog
+{
+public:
+    R36SDynoView(QWidget *parent, const R36SCsvData &d) : QDialog(parent)
+    {
+        for (const QString &name : d.names)
+            log.names.push_back(name.toStdString());
+        const int n = d.rows();
+        log.rows.assign(n, std::vector<double>(log.names.size(), 0.0));
+        for (int c = 0; c < (int)log.names.size() && c < d.cols.size(); c++)
+            for (int r = 0; r < n && r < d.cols.at(c).size(); r++)
+                log.rows[r][c] = d.cols.at(c).at(r);
+        const QString path = R36S_FILES_DIR + "dyno_setup.txt";
+        const bool had = s.load(path.toStdString());
+        s.guessColumns(log.names);
+        if (!had)
+            s.save(path.toStdString());
+        pulls = r36sdyno::findPulls(log, s);
+        if (s.paramGraph.empty())
+            guessParams();
+        for (const std::string &p : s.paramGraph)
+        {
+            int c = log.col(p);
+            if (c >= 0 && (int)params.size() < 4)
+                params.push_back(c);
+        }
+        for (size_t k = 1; k < pulls.size(); k++)
+            if (pulls[k].pts.size() > pulls[cur].pts.size())
+                cur = (int)k;
+        pickPull(cur);
+        setWindowTitle("Dyno - " + QFileInfo(d.path).fileName());
+        QScreen *scr = parent ? parent->screen() : QGuiApplication::primaryScreen();
+        QRect av = scr ? scr->availableGeometry() : QRect(0, 0, 640, 480);
+        if (av.width() <= 800 || av.height() <= 600)
+            setGeometry(av);                   // R36S: whole screen
+        else
+            resize(1000, 700);
+        setFocusPolicy(Qt::StrongFocus);
+    }
+ 
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.fillRect(rect(), QColor(18, 18, 22));
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::white);
+        const int lh = fontMetrics().height();
+        if (pulls.empty())
+        {
+            p.drawText(rect(), Qt::AlignCenter, QString("No full-throttle pulls in this log\n(throttle >= %1%)\n\nB / Esc: back")
+                                                     .arg(s.triggerPct));
+            return;
+        }
+        const r36sdyno::Pull &pl = pulls[cur];
+        const int m0 = mainMethod(pl);
+        const int ci = qBound(0, cursor, (int)pl.pts.size() - 1);
+        const r36sdyno::Point &cp = pl.pts[ci];
+ 
+        // header: which pull / method / label, then the readout at the RPM line
+        p.drawText(QRect(8, 2, width() - 16, lh), Qt::AlignLeft | Qt::AlignVCenter,
+                   QString("Pull %1 of %2 - %3-%4 RPM - %5 - %6").arg(cur + 1).arg(pulls.size())
+                       .arg(pl.rpmLo, 0, 'f', 0).arg(pl.rpmHi, 0, 'f', 0).arg(r36sdyno::methodName(m0))
+                       .arg(QString::fromStdString(r36sdyno::hpLabel(s, m0))));
+        p.drawText(QRect(8, 2 + lh, width() - 16, lh), Qt::AlignLeft | Qt::AlignVCenter,
+                   QString("%1 RPM   %2 HP   %3 ft-lb        (red = HP, blue = ft-lb%4)").arg(cp.rpm, 0, 'f', 0)
+                       .arg(cp.hp[m0], 0, 'f', 0).arg(cp.tq[m0], 0, 'f', 0)
+                       .arg(pl.note.empty() ? QString() : "; " + QString::fromStdString(pl.note)));
+ 
+        // areas: dyno on top, parameter graph under, RPM labels at the bottom
+        const int left = fontMetrics().horizontalAdvance("0000") + 12, right = width() - 10;
+        const int top = 2 * lh + 8, bottom = height() - lh - 6;
+        const int split = params.empty() ? bottom : top + (bottom - top) * 62 / 100;
+        dyno = QRect(left, top, right - left, split - top - (params.empty() ? 0 : 6));
+        par = params.empty() ? QRect() : QRect(left, split, right - left, bottom - split);
+ 
+        // dyno scale: axis_max, raised in steps of 50 if a curve goes over it
+        double ymax = s.axisMax > 0 ? s.axisMax : 300, top_v = 0;
+        for (const r36sdyno::Point &pt : pl.pts)
+            for (int m = 0; m < r36sdyno::N_METHODS; m++)
+                if (showsMethod(pl, m, m0))
+                    top_v = qMax(top_v, qMax(pt.hp[m] == pt.hp[m] ? pt.hp[m] : 0.0, pt.tq[m] == pt.tq[m] ? pt.tq[m] : 0.0));
+        while (ymax < top_v)
+            ymax += 50;
+        auto Y = [&](double v) { return dyno.bottom() - v / ymax * dyno.height(); };
+ 
+        // grid
+        QPen grid(QColor(60, 60, 70));
+        const double xstep = hi - lo > 4000 ? 1000 : 500, ystep = ymax > 400 ? 100 : 50;
+        for (double r = lo; r <= hi + 1; r += xstep)
+        {
+            p.setPen(grid);
+            p.drawLine(QPointF(X(r), dyno.top()), QPointF(X(r), dyno.bottom()));
+            if (!par.isNull())
+                p.drawLine(QPointF(X(r), par.top()), QPointF(X(r), par.bottom()));
+            p.setPen(QColor(170, 170, 180));
+            p.drawText(QRectF(X(r) - 40, bottom + 2, 80, lh), Qt::AlignCenter, QString::number(r, 'f', 0));
+        }
+        for (double v = 0; v <= ymax + 0.1; v += ystep)
+        {
+            p.setPen(grid);
+            p.drawLine(QPointF(dyno.left(), Y(v)), QPointF(dyno.right(), Y(v)));
+            p.setPen(QColor(170, 170, 180));
+            p.drawText(QRectF(0, Y(v) - lh / 2.0, left - 6, lh), Qt::AlignRight | Qt::AlignVCenter, QString::number(v, 'f', 0));
+        }
+        p.setPen(QColor(90, 90, 100));
+        p.drawRect(dyno);
+ 
+        // curves: main method thick, other shown methods thin dashed; Airflow dotted where MAF at max
+        for (int m = 0; m < r36sdyno::N_METHODS; m++)
+        {
+            if (!showsMethod(pl, m, m0))
+                continue;
+            for (int which = 0; which < 2; which++)    // 0 = HP, 1 = ft-lb
+            {
+                QColor col = which == 0 ? QColor(235, 80, 60) : QColor(70, 140, 245);
+                for (size_t i = 1; i < pl.pts.size(); i++)
+                {
+                    const r36sdyno::Point &a = pl.pts[i - 1], &b = pl.pts[i];
+                    double va = which == 0 ? a.hp[m] : a.tq[m], vb = which == 0 ? b.hp[m] : b.tq[m];
+                    if (!(va == va) || !(vb == vb))
+                        continue;
+                    Qt::PenStyle st = m == m0 ? Qt::SolidLine : Qt::DashLine;
+                    if (m == r36sdyno::AIRFLOW && (a.mafAtMax || b.mafAtMax))
+                        st = Qt::DotLine;
+                    p.setPen(QPen(col, m == m0 ? 3 : 1, st));
+                    p.drawLine(QPointF(X(a.rpm), Y(va)), QPointF(X(b.rpm), Y(vb)));
+                }
+            }
+        }
+ 
+        // parameter graph: each value on its own scale, names + values at the RPM line
+        static const QColor pc[] = { QColor(240, 200, 60), QColor(80, 220, 120), QColor(200, 120, 240), QColor(240, 140, 60) };
+        if (!par.isNull())
+        {
+            p.setPen(QColor(90, 90, 100));
+            p.drawRect(par);
+            for (size_t k = 0; k < params.size(); k++)
+            {
+                const int c = params[k];
+                double vlo = 1e9, vhi = -1e9;
+                for (int r = pl.firstRow; r <= pl.lastRow; r++)
+                {
+                    vlo = qMin(vlo, log.rows[r][c]);
+                    vhi = qMax(vhi, log.rows[r][c]);
+                }
+                if (vhi - vlo < 1e-6)
+                    vhi = vlo + 1;
+                auto PY = [&](double v) { return par.bottom() - 4 - (v - vlo) / (vhi - vlo) * (par.height() - 8); };
+                p.setPen(QPen(pc[k], 2));
+                for (int r = pl.firstRow + 1; r <= pl.lastRow; r++)
+                    p.drawLine(QPointF(X(pl.pts[r - 1 - pl.firstRow].rpm), PY(log.rows[r - 1][c])),
+                               QPointF(X(pl.pts[r - pl.firstRow].rpm), PY(log.rows[r][c])));
+                p.drawText(QRect(par.left() + 6, par.top() + 2 + (int)k * lh, par.width() - 12, lh), Qt::AlignLeft | Qt::AlignVCenter,
+                           QString("%1: %2").arg(QString::fromStdString(log.names[c]))
+                               .arg(log.rows[pl.firstRow + ci][c], 0, 'f', 2));
+            }
+        }
+ 
+        // RPM line through both graphs, dots on the main HP / ft-lb
+        const double cx = X(cp.rpm);
+        p.setPen(QPen(Qt::white, 1, Qt::DotLine));
+        p.drawLine(QPointF(cx, dyno.top()), QPointF(cx, par.isNull() ? dyno.bottom() : par.bottom()));
+        p.setPen(Qt::NoPen);
+        if (cp.hp[m0] == cp.hp[m0])
+        {
+            p.setBrush(QColor(235, 80, 60));
+            p.drawEllipse(QPointF(cx, Y(cp.hp[m0])), 4, 4);
+            p.setBrush(QColor(70, 140, 245));
+            p.drawEllipse(QPointF(cx, Y(cp.tq[m0])), 4, 4);
+        }
+    }
+ 
+    void keyPressEvent(QKeyEvent *e) override
+    {
+        switch (e->key())
+        {
+        case Qt::Key_Left:  if (cur > 0) pickPull(cur - 1); break;
+        case Qt::Key_Right: if (cur + 1 < (int)pulls.size()) pickPull(cur + 1); break;
+        case Qt::Key_Up:    cursor++; break;
+        case Qt::Key_Down:  cursor--; break;
+        default: QDialog::keyPressEvent(e); return;      // Esc (B) closes
+        }
+        if (!pulls.empty())
+            cursor = qBound(0, cursor, (int)pulls[cur].pts.size() - 1);
+        update();
+    }
+ 
+    void mousePressEvent(QMouseEvent *e) override
+    {
+        if (pulls.empty())
+            return;
+        const double x = e->pos().x();
+        const std::vector<r36sdyno::Point> &pts = pulls[cur].pts;
+        double best = 1e18;
+        for (size_t i = 0; i < pts.size(); i++)
+            if (qAbs(X(pts[i].rpm) - x) < best)
+            {
+                best = qAbs(X(pts[i].rpm) - x);
+                cursor = (int)i;
+            }
+        update();
+    }
+ 
+private:
+    r36sdyno::Log log;
+    r36sdyno::Setup s;
+    std::vector<r36sdyno::Pull> pulls;
+    std::vector<int> params;
+    int cur = 0, cursor = 0;
+    double lo = 0, hi = 1;
+    QRect dyno, par;
+ 
+    double X(double rpm) const { return dyno.left() + (rpm - lo) / qMax(1.0, hi - lo) * dyno.width(); }
+ 
+    int mainMethod(const r36sdyno::Pull &pl) const
+    {
+        if (pl.has[s.mainMethod])
+            return s.mainMethod;
+        for (int m = 0; m < r36sdyno::N_METHODS; m++)
+            if (pl.has[m])
+                return m;
+        return 0;
+    }
+    bool showsMethod(const r36sdyno::Pull &pl, int m, int m0) const { return pl.has[m] && (m == m0 || s.shown[m]); }
+ 
+    // new pull: RPM range rounded to 500, RPM line at peak HP
+    void pickPull(int k)
+    {
+        cur = k;
+        if (pulls.empty())
+            return;
+        const r36sdyno::Pull &pl = pulls[cur];
+        lo = std::floor(pl.rpmLo / 500.0) * 500.0;
+        hi = std::ceil(pl.rpmHi / 500.0) * 500.0;
+        if (hi <= lo)
+            hi = lo + 500;
+        const int m0 = mainMethod(pl);
+        cursor = 0;
+        for (size_t i = 0; i < pl.pts.size(); i++)
+            if (pl.pts[i].hp[m0] > pl.pts[cursor].hp[m0])
+                cursor = (int)i;
+    }
+ 
+    // no param_graph lines: wideband (or A/F sensor), boost, ignition timing
+    void guessParams()
+    {
+        const std::vector<std::vector<const char *> > wants = {
+            { "wideband", "a/f sensor #1" }, { "manifold relative", "boost" }, { "ignition total timing", "ignition timing" } };
+        for (const auto &w : wants)
+            for (const char *key : w)
+            {
+                bool found = false;
+                for (const std::string &n : log.names)
+                    if (QString::fromStdString(n).toLower().contains(key))
+                    {
+                        s.paramGraph.push_back(n);
+                        found = true;
+                        break;
+                    }
+                if (found)
+                    break;
+            }
+    }
+};
 // ===== end R36S quick views =====
 class R36SCsvViewer : public QWidget
 {
@@ -6238,6 +6511,7 @@ public:
     void showTableCycle() { cycleTable(); }
     void showTableViews() { openTableViews(); }
     void showDynoPulls() { r36sDynoReport(this, data()); }   // R36S: Edit > Dyno pulls in this log  
+    void showDynoView() { R36SDynoView dv(this, data()); dv.exec(); }   // R36S: Edit > Dyno view
     void tableSent() { tableArrived(); }
     // Edit > Quick views... / Next quick view
     void showQuickViews() { openQuickViews(); }
@@ -8474,6 +8748,11 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
         edit->addSeparator();
         QAction *tableView = edit->addAction("Table view on / off   (FN+B)");
         QAction *tableViews = edit->addAction("Table views...");
+                QAction *dynoView = edit->addAction("Dyno view...");
+        QObject::connect(dynoView, &QAction::triggered, dynoView, []() {
+            if (r36sCsvViewer)
+                r36sCsvViewer->showDynoView();
+        });
         QAction *dynoPulls = edit->addAction("Dyno pulls in this log...");
         QObject::connect(dynoPulls, &QAction::triggered, dynoPulls, []() {
             if (r36sCsvViewer)
