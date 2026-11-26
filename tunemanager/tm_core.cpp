@@ -740,6 +740,11 @@ QStringList TmCore::zipFilesOf(const QString &car) const
 
 bool TmCore::sendZip(const QString &car, QString *zipPath, QString *err) const
 {
+    return sendZip(car, zipPath, err, QString());
+}
+
+bool TmCore::sendZip(const QString &car, QString *zipPath, QString *err, const QString &reportDir) const
+{
     if (car.isEmpty() || !QFileInfo::exists(carDir(car) + "/car.ini"))
     {
         if (err) *err = "Pick a car first (None has no zip).";
@@ -750,7 +755,25 @@ bool TmCore::sendZip(const QString &car, QString *zipPath, QString *err) const
     QString path = dir + "/" + car + "_" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + ".zip";
     for (int n = 2; QFileInfo::exists(path); n++)
         path = dir + "/" + car + "_" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + "_" + QString::number(n) + ".zip";
-    if (!TmZip::write(path, carDir(car), zipFilesOf(car), car + "/", err))
+    QList<TmZipSource> sources;
+    TmZipSource carFiles;
+    carFiles.baseDir = carDir(car);
+    carFiles.relFiles = zipFilesOf(car);
+    carFiles.prefix = car + "/";
+    sources << carFiles;
+    if (!reportDir.isEmpty() && QFileInfo(reportDir).isDir())
+    {
+        // R36S: the device report, as R36S-report/ beside the car (Receive zip never puts it in a car)
+        TmZipSource report;
+        report.baseDir = reportDir;
+        report.prefix = "R36S-report/";
+        QDirIterator it(reportDir, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext())
+            report.relFiles << QDir(reportDir).relativeFilePath(it.next());
+        report.relFiles.sort();
+        sources << report;
+    }
+    if (!TmZip::write(path, sources, err))
         return false;
     if (zipPath) *zipPath = path;
     return true;
@@ -846,8 +869,9 @@ bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes,
         QDir(tmp).removeRecursively();
         return false;
     }
-    // Nothing from the zip under definitions/ export/ import/ (definitions travel on their own)
-    for (const char *sub : { "definitions", "export", "import" })
+    // Nothing from the zip under definitions/ export/ import/ (definitions travel on their own),
+    // and never a device report (only there if someone zipped a car folder with one in it)
+    for (const char *sub : { "definitions", "export", "import", "R36S-report" })
         QDir(tmp + "/" + sub).removeRecursively();
     const QString dir = carDir(car);
     const bool existed = QFileInfo::exists(dir);
@@ -884,6 +908,23 @@ bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes,
             QFile::copy(zip, kept);
     }
     if (carOut) *carOut = car;
+
+    // A device report from an R36S (R36S-report/ in the zip): next to the zip, never in the car
+    for (const TmZipEntry &e : entries)
+        if (e.name.startsWith("R36S-report/") && !e.isDir())
+        {
+            const QString rep = dir + "/import/" + QFileInfo(zip).completeBaseName() + "-report";
+            QDir(rep).removeRecursively();
+            QString e2;
+            if (TmZip::extractAll(zip, rep, "R36S-report/", &e2))
+            {
+                if (notes) *notes << "A device report came with it (the R36S's logs and history): "
+                                     "import/" + QFileInfo(rep).fileName() + "/";
+            }
+            else if (notes)
+                *notes << "The device report in the zip could not be unpacked: " + e2;
+            break;
+        }
 
     // What the other side needs that isn't here (definitions travel on their own)
     TmCar c;

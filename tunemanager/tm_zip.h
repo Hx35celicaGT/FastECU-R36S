@@ -19,8 +19,19 @@ struct TmZipEntry
     bool isDir() const { return name.endsWith('/'); }
 };
 
+// One folder's files for write(): baseDir + relFiles, stored in the zip as prefix + relative path
+struct TmZipSource
+{
+    QString baseDir;
+    QStringList relFiles;
+    QString prefix;
+};
+
 namespace TmZip
 {
+    // Same, from several folders (Send zip: the car + the device report)
+    bool write(const QString &zipPath, const QList<TmZipSource> &sources, QString *err);
+
     // Zip the files (paths relative to baseDir) into zipPath, each stored as prefix + relative path.
     // Keeps each file's date. false + *err on failure (a half-written zip is removed).
     bool write(const QString &zipPath, const QString &baseDir, const QStringList &relFiles,

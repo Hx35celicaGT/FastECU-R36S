@@ -169,6 +169,8 @@ GP=$!
 sleep 1
 
 cd "$APPDIR" || exit 1
+REPORT="$PKG/r36s-report.sh"     # device report: a history line when it starts / ends
+[ -f "$REPORT" ] && sh "$REPORT" start fastecu "${1:+open $(basename "$1")}"
 run "$APPDIR/FastECU" "$@" &     # "$@" = a ROM to open (Tune Manager > Open in FastECU)
 FE=$!
 
@@ -177,6 +179,8 @@ FE=$!
 #  - SELECT + START held (quits gamepad_mouse) = emergency exit
 wait -n $GP $FE
 CODE=$?
+# still running = SELECT + START ended gamepad_mouse first; else FastECU's own exit code
+[ -f "$REPORT" ] && sh "$REPORT" end fastecu "$(kill -0 $FE 2>/dev/null && echo running || echo ended)" "$CODE"
 
 kill $GP $FE 2>/dev/null
 sleep 2

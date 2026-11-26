@@ -9,6 +9,12 @@
 #include <QFileInfo>
 #include <QApplication>
 #include <QTimer>
+#include <QDir>
+#include <QDirIterator>
+#include <QDateTime>
+#include <QSysInfo>
+#include <QRegularExpression>
+#include "tm_zip.h"
 
 // The rows of the menu: what it is, what the drive holds, who can use it
 struct TmTransferKind { const char *id, *name, *about; };
@@ -23,7 +29,14 @@ static const TmTransferKind KINDS[] = {
                                      "car's own copy if it has one. Saved back when you finish." },
     { "card",        "Whole card",   "R36S Data Transfer: the whole card for a PC (Windows, Mac, Linux). "
                                      "Not for phones." },
+    { "report",      "Send report",  "A device report as one zip on the FASTECU drive, to email for troubleshooting: "
+                                     "the apps' logs, the usage history and a device summary. No ROMs, car logs, "
+                                     "notes or pictures. Works with None too." },
+    { "report-in-zip", "Report in Send zip", "Y: switch on / off. On: every Send zip also has a device report "
+                                     "(app logs and usage history for troubleshooting, no personal files)." },
 };
+static const char *REPORT_SENTENCE = "Includes a device report (app logs and usage history for troubleshooting, "
+                                     "no personal files).";
 static const int N_KINDS = int(sizeof(KINDS) / sizeof(KINDS[0]));
 
 TmTransferDialog::TmTransferDialog(TmCore *c, const QString &s, std::function<void()> before, QWidget *parent)
@@ -37,16 +50,16 @@ TmTransferDialog::TmTransferDialog(TmCore *c, const QString &s, std::function<vo
     title->setWordWrap(true);
     lay->addWidget(title);
     list = new QListWidget;
-    list->setStyleSheet("font-size: 22px;");
+    list->setStyleSheet("font-size: 20px;");     // 8 rows fit with the description under them
     for (int i = 0; i < N_KINDS; i++)
         list->addItem(KINDS[i].name);
     list->addItem("Back");
-    lay->addWidget(list, 1);
+    lay->addWidget(list, 3);
     body = new QLabel;
     body->setWordWrap(true);
     body->setAlignment(Qt::AlignTop | Qt::AlignLeft);
     body->setStyleSheet("font-size: 18px;");
-    lay->addWidget(body, 1);
+    lay->addWidget(body, 2);
     QHBoxLayout *row = new QHBoxLayout;
     keys = new QLabel;
     keys->setWordWrap(true);
@@ -65,15 +78,86 @@ TmTransferDialog::TmTransferDialog(TmCore *c, const QString &s, std::function<vo
     connect(list, &QListWidget::currentRowChanged, this, [this](int r) {
         if (state != Menu)
             return;
-        body->setText(r >= 0 && r < N_KINDS ? QString(KINDS[r].about) : QString("Back to Tune Manager."));
+        body->setText(aboutRow(r));
     });
     connect(list, &QListWidget::itemActivated, this, [this]() { start(list->currentRow()); });
     connect(finishBtn, &QPushButton::clicked, this, [this]() { if (state == On) finish(); });
     connect(backBtn, &QPushButton::clicked, this, [this]() { if (state == Result) showMenu(); });
     car = core->activeCar();
+    refreshToggle();
     showMenu();
     list->setCurrentRow(0);
     setWindowState(Qt::WindowFullScreen);
+}
+
+// ---------------------------------------------------------------- device report (R36S)
+
+QString TmTransferDialog::pkgDir() const
+{
+    return QFileInfo(script).absolutePath();
+}
+
+bool TmTransferDialog::reportInZip() const
+{
+    QFile f(pkgDir() + "/r36s-settings.txt");
+    QString v;
+    if (f.open(QIODevice::ReadOnly))
+        for (const QString &l : QString::fromUtf8(f.readAll()).split('\n'))
+            if (l.trimmed().startsWith("report_in_zip="))
+                v = l.trimmed().section('=', 1);    // the last one wins
+    return v != "off";
+}
+
+void TmTransferDialog::setReportInZip(bool on)
+{
+    QProcess::execute("/bin/sh", QStringList() << pkgDir() + "/r36s-settings.sh" << "set" << "report_in_zip"
+                                               << (on ? "on" : "off"));
+    refreshToggle();
+}
+
+void TmTransferDialog::refreshToggle()
+{
+    for (int i = 0; i < N_KINDS; i++)
+        if (QString(KINDS[i].id) == "report-in-zip" && list->item(i))
+            list->item(i)->setText(QString(KINDS[i].name) + ":   " + (reportInZip() ? "On" : "Off"));
+}
+
+QString TmTransferDialog::aboutRow(int r) const
+{
+    if (r < 0 || r >= N_KINDS)
+        return "Back to Tune Manager.";
+    QString t = KINDS[r].about;
+    if (QString(KINDS[r].id) == "zip-send")
+        t += reportInZip() ? QString(" ") + REPORT_SENTENCE : QString(" No device report in it (switched off below).");
+    return t;
+}
+
+QString TmTransferDialog::makeReport(QString *err)
+{
+    const QString rs = pkgDir() + "/r36s-report.sh";
+    if (!QFileInfo::exists(rs))
+    {
+        if (err) *err = "Not found: " + rs;
+        return QString();
+    }
+    const QString out = pkgDir() + "/R36S-report/out";
+    QDir().mkpath(out);
+    QProcess p;
+    p.setProcessChannelMode(QProcess::MergedChannels);
+    p.start("/bin/sh", QStringList() << rs << "make" << out);
+    if (!p.waitForFinished(60000) || p.exitCode() != 0)
+    {
+        p.kill();
+        if (err) *err = "The report could not be made: " + QString::fromLocal8Bit(p.readAll()).trimmed();
+        return QString();
+    }
+    const QString dir = out + "/R36S-report";
+    if (!QFileInfo(dir).isDir())
+    {
+        if (err) *err = "The report could not be made: " + QString::fromLocal8Bit(p.readAll()).trimmed();
+        return QString();
+    }
+    return dir;
 }
 
 void TmTransferDialog::showMenu()
@@ -84,8 +168,7 @@ void TmTransferDialog::showMenu()
     finishBtn->hide();
     backBtn->hide();
     keys->setText("D-pad: choose    Y: start    B: back to Tune Manager");
-    const int r = list->currentRow();
-    body->setText(r >= 0 && r < N_KINDS ? QString(KINDS[r].about) : QString("Back to Tune Manager."));
+    body->setText(aboutRow(list->currentRow()));
     list->setFocus();
 }
 
@@ -131,6 +214,11 @@ void TmTransferDialog::run(const QStringList &args, std::function<void(bool, con
 
 void TmTransferDialog::start(int row)
 {
+    // One Y press reaches the list (activated) and then this screen (keyPressEvent): once only
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (nowMs - lastStartMs < 400)
+        return;
+    lastStartMs = nowMs;
     if (row < 0 || row >= N_KINDS)
     {
         accept();
@@ -142,6 +230,12 @@ void TmTransferDialog::start(int row)
         return;
     }
     mode = KINDS[row].id;
+    if (mode == "report-in-zip")
+    {
+        setReportInZip(!reportInZip());              // Y switches it; stays in the menu
+        body->setText(aboutRow(row));
+        return;
+    }
     const QString carText = car.isEmpty() ? QString("None (FastECU-Files)") : car;
     if (beforeStart)
         beforeStart();
@@ -153,8 +247,10 @@ void TmTransferDialog::start(int row)
             return;
         }
         showText(Busy, "Send zip", "Making the zip of " + car + "...", "");
-        QString zip, err;
-        if (!core->sendZip(car, &zip, &err))
+        QString zip, err, reportDir, reportErr;
+        if (reportInZip())
+            reportDir = makeReport(&reportErr);      // no report: the zip is still made, without it
+        if (!core->sendZip(car, &zip, &err, reportDir))
         {
             showText(Result, "Send zip", "Could not make the zip:\n" + err, "Y / B: back");
             return;
@@ -164,9 +260,50 @@ void TmTransferDialog::start(int row)
                                "1. On the phone / PC open the FASTECU drive and share / email the zip, or copy it off.\n"
                                "2. Eject the drive on the phone / PC.\n"
                                "3. Press B.").arg(QFileInfo(zip).fileName()).arg(mb, 0, 'f', 1);
+        if (!reportDir.isEmpty())
+            text += QString("\n\n") + REPORT_SENTENCE;
+        else if (reportInZip())
+            text += "\n\nNo device report in it: " + reportErr;
         if (mb > 24)
             text += "\n\nOver about 25 MB is too big for most email: copy it to a PC, or use a share link.";
         turnOn(QStringList() << "on" << "zip-send" << zip, text);
+        return;
+    }
+    if (mode == "report")
+    {
+        showText(Busy, "Send report", "Making the device report...", "");
+        QString err;
+        const QString dir = makeReport(&err);
+        if (dir.isEmpty())
+        {
+            showText(Result, "Send report", err, "Y / B: back");
+            return;
+        }
+        // One zip: R36S-report_<unit>_<date>.zip (older ones are removed)
+        const QString out = QFileInfo(dir).absolutePath();
+        for (const QFileInfo &old : QDir(out).entryInfoList(QStringList() << "R36S-report_*.zip", QDir::Files))
+            QFile::remove(old.absoluteFilePath());
+        QString host = QSysInfo::machineHostName();
+        host.replace(QRegularExpression("[^A-Za-z0-9_-]"), "");
+        const QString zip = out + "/R36S-report_" + (host.isEmpty() ? QString("R36S") : host) + "_"
+                            + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + ".zip";
+        QStringList files;
+        QDirIterator it(dir, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext())
+            files << QDir(out).relativeFilePath(it.next());   // "R36S-report/..."
+        files.sort();
+        if (!TmZip::write(zip, out, files, QString(), &err))
+        {
+            showText(Result, "Send report", "Could not make the zip:\n" + err, "Y / B: back");
+            return;
+        }
+        turnOn(QStringList() << "on" << "zip-send" << zip,
+               QString("The FASTECU drive holds only:\n\n    %1   (%2 KB)\n\n"
+                       "App logs, usage history and a device summary, for troubleshooting. No ROMs, car logs, "
+                       "notes or pictures.\n\n"
+                       "1. On the phone / PC share / email the zip, or copy it off.\n"
+                       "2. Eject the drive on the phone / PC.\n"
+                       "3. Press B.").arg(QFileInfo(zip).fileName()).arg(QFileInfo(zip).size() / 1024));
         return;
     }
     if (mode == "zip-receive")
@@ -261,6 +398,8 @@ void TmTransferDialog::keyPressEvent(QKeyEvent *e)
         if (k == Qt::Key_Escape) { finish(); return; }
         return;                          // nothing else while it is on
     case Result:
+        if (enter && QDateTime::currentMSecsSinceEpoch() - lastStartMs < 400)
+            return;                      // the Y that started it, not a new press
         if (enter || k == Qt::Key_Escape)
         {
             if (mode == "zip-receive" && !core->incomingZips().isEmpty())

@@ -169,6 +169,9 @@ cd "$APPDIR" || exit 1
 SHUTDOWN=/tmp/tunemanager-shutdown
 rm -f "$SHUTDOWN"
 [ -n "$MODE" ] && LAST_SCREEN=working     # Settings / Shut Down cancelled: "Working..." until the menu draws
+REPORT="$PKG/r36s-report.sh"              # device report: a history line when it starts / ends
+APP="${MODE:-tunemanager}"
+[ -f "$REPORT" ] && sh "$REPORT" start "$APP"
 case "$MODE" in
     settings) run "$TM" --r36s --files "$FILES" --settings "$PKG/r36s-settings.sh" & ;;
     shutdown) run "$TM" --r36s --shutdown "$SHUTDOWN" & ;;
@@ -177,6 +180,9 @@ esac
 T=$!
 # Tune Manager closed (Use / Open in FastECU / Quit), or SELECT + START held = emergency exit
 wait -n $GP $T
+CODE=$?
+# still running = SELECT + START ended gamepad_mouse first; else Tune Manager's own exit code
+[ -f "$REPORT" ] && sh "$REPORT" end "$APP" "$(kill -0 $T 2>/dev/null && echo running || echo ended)" "$CODE"
 kill $GP $T 2>/dev/null
 sleep 1
 kill -9 $T 2>/dev/null
@@ -187,6 +193,7 @@ wait 2>/dev/null
 if [ -z "$MODE" ]; then
     AFTER="$(run "$TM" --files "$FILES" --active 2>/dev/null)"
     echo "Active after: '${AFTER}'"
+    [ "$AFTER" != "$BEFORE" ] && [ -f "$REPORT" ] && sh "$REPORT" event car "${BEFORE:-None} -> ${AFTER:-None}"
     set_menu_picture "$AFTER"
     set_menu_name "$AFTER"
 fi

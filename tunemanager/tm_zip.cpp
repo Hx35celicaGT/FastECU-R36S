@@ -84,6 +84,15 @@ QString cleanName(QString n)
 bool TmZip::write(const QString &zipPath, const QString &baseDir, const QStringList &relFiles,
                   const QString &prefix, QString *err)
 {
+    TmZipSource src;
+    src.baseDir = baseDir;
+    src.relFiles = relFiles;
+    src.prefix = prefix;
+    return write(zipPath, QList<TmZipSource>() << src, err);
+}
+
+bool TmZip::write(const QString &zipPath, const QList<TmZipSource> &sources, QString *err)
+{
     QFile out(zipPath);
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate))
     {
@@ -98,15 +107,16 @@ bool TmZip::write(const QString &zipPath, const QString &baseDir, const QStringL
     };
     QByteArray central;
     quint16 count = 0;
-    for (const QString &rel : relFiles)
+    for (const TmZipSource &src : sources)
+    for (const QString &rel : src.relFiles)
     {
-        QFile f(QDir(baseDir).filePath(rel));
+        QFile f(QDir(src.baseDir).filePath(rel));
         if (!f.open(QIODevice::ReadOnly))
             return fail("Could not read " + f.fileName());
         const QByteArray data = f.readAll();
         const QDateTime mod = QFileInfo(f).lastModified();
         f.close();
-        const QByteArray name = (prefix + rel).toUtf8();
+        const QByteArray name = (src.prefix + rel).toUtf8();
         const quint32 crc = quint32(crc32(0L, reinterpret_cast<const Bytef *>(data.constData()), uInt(data.size())));
         QByteArray packed;
         quint16 method = 8;

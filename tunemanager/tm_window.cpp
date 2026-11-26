@@ -34,6 +34,7 @@
 #include <QShortcut>
 #include <QCloseEvent>
 #include <QRegularExpression>
+#include <QProcess>
 #include <QTextStream>
 #include <QSaveFile>
 #include <QFontDatabase>
@@ -541,6 +542,16 @@ bool TmWindow::loadZip(const QString &zip)
     QStringList notes;
     const bool ok = core->receiveZip(zip, &car, &notes, &err);
     QApplication::restoreOverrideCursor();
+    if (!transferScript.isEmpty())
+    {
+        // R36S: a line in the device report history (FastECU-R36S/r36s-report.sh)
+        const QString rs = QFileInfo(transferScript).absolutePath() + "/r36s-report.sh";
+        if (QFileInfo::exists(rs))
+            QProcess::execute("/bin/sh", QStringList() << rs << "event" << "zip"
+                              << (ok ? car + " loaded from " + QFileInfo(zip).fileName()
+                                       + (notes.isEmpty() ? QString() : " (" + notes.join("; ") + ")")
+                                     : QFileInfo(zip).fileName() + " NOT loaded: " + err));
+    }
     if (!ok)
     {
         QMessageBox::warning(this, "Receive zip", "Not loaded:\n" + err);

@@ -92,6 +92,8 @@ public:
     // transfer), export/ + import/ (the zips themselves) and PC-only files (pc_windows.txt).
     QStringList zipFilesOf(const QString &car) const;           // relative paths that go in
     bool sendZip(const QString &car, QString *zipPath, QString *err) const;   // -> <car>/export/<car>_<date>.zip
+    // R36S: same, with a device report folder added as R36S-report/ (next to <car>/, never in the car)
+    bool sendZip(const QString &car, QString *zipPath, QString *err, const QString &reportDir) const;
     // What a zip holds: the car it is ("" + *err = not a car zip), files, newest file date
     bool peekZip(const QString &zip, QString *car, int *files, QDateTime *newest, QString *err) const;
     // Receive: the car's folder becomes exactly the zip (definitions/, export/, import/ kept).

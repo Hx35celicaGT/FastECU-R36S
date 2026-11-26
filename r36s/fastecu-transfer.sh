@@ -25,6 +25,7 @@
 #   - saved back to where ON copied from, even if the car was switched in between
 #
 # v5.0 2026-11-25: one script, run from Tune Manager; zip send / receive; finish for the launchers.
+# v5.1 2026-11-25: a line in the device report history for each transfer (r36s-report.sh)
 
 export PATH="${FASTECU_TEST_BIN:+$FASTECU_TEST_BIN:}/usr/sbin:/sbin:/usr/bin:/bin:$PATH"
 PKG="$(cd "$(dirname "$0")" && pwd)"            # FastECU-R36S
@@ -43,6 +44,7 @@ GADGETS="${FASTECU_GADGETS:-/sys/kernel/config/usb_gadget}"
 ST="${FASTECU_STORAGE:-/storage}"     # where the drive images live (tests can point these elsewhere)
 
 say() { echo "$*"; echo "$*" >> "$LOG"; }
+report() { [ -f "$PKG/r36s-report.sh" ] && sh "$PKG/r36s-report.sh" event "$@" >/dev/null 2>&1; }   # device report history
 
 # ---------- the two drives ----------
 drive_vars() {	# $1 = phone | defs
@@ -371,13 +373,17 @@ case "$1" in
 				off_all; drive_on zip-send "$3" ;;
 			card) off_all; card_on_now ;;
 			*) say "ERROR: on what? tuning | defs | zip-send <zip> | zip-receive | card"; exit 1 ;;
-		esac ;;
+		esac
+		[ -n "$OFF_DONE" ] && report transfer "off first: $OFF_DONE"
+		report transfer "on $2${WHAT:+: $WHAT}" ;;
 	off|finish)
 		off_all
-		if [ -n "$OFF_ERROR" ]; then say "ERROR: $OFF_ERROR"; exit 1; fi
+		if [ -n "$OFF_ERROR" ]; then report transfer "ERROR: $OFF_ERROR"; say "ERROR: $OFF_ERROR"; exit 1; fi
 		if [ -z "$OFF_DONE" ]; then
 			[ "$1" = off ] && say "OK: nothing was on"
 		else
+			if [ "$1" = finish ]; then report transfer "finished one left on (power off / crash / SELECT + START): $OFF_DONE"
+			else report transfer "off: $OFF_DONE"; fi
 			say "OK: $OFF_DONE"
 		fi ;;
 	status) status ;;

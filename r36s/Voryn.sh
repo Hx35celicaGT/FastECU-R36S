@@ -125,12 +125,16 @@ GP=$!
 sleep 1
 
 cd "$APPDIR" || exit 1
+REPORT="$PKG/r36s-report.sh"     # device report: a history line when it starts / ends
+[ -f "$REPORT" ] && sh "$REPORT" start voryn
 run "$APPDIR/flexctl" --files "$FILES" &
 FC=$!
 
 # Stop when either ends: Voryn closed, or SELECT + START held (emergency exit)
 wait -n $GP $FC
 CODE=$?
+# still running = SELECT + START ended gamepad_mouse first; else Voryn's own exit code
+[ -f "$REPORT" ] && sh "$REPORT" end voryn "$(kill -0 $FC 2>/dev/null && echo running || echo ended)" "$CODE"
 
 kill $GP $FC 2>/dev/null
 sleep 2
