@@ -72,7 +72,7 @@ bool Setup::load(const std::string &path)
         else if (k == "trigger_pct") triggerPct = d;
         else if (k == "axis_max") axisMax = d;
         else if (k == "smoothing") smoothing = std::max(0, (int)d);
-        else if (k == "main_method") mainMethod = std::clamp((int)d, 0, N_METHODS - 1);
+        else if (k == "main_method") mainMethod = std::min(std::max((int)d, 0), N_METHODS - 1);
         else if (k == "shown")
             for (int m = 0; m < N_METHODS; m++) shown[m] = v.find(char('0' + m)) != std::string::npos;
         else if (k == "param_graph") paramGraph.push_back(v);
@@ -244,7 +244,7 @@ std::vector<Pull> findPulls(const Log &log, const Setup &s0, int minRows)
             pt.mafAtMax = mv == mv && mv >= s.mafMaxV;
             // Fuel flow (g/s)
             double eth = val(log, i, cE);
-            double e = std::clamp((eth == eth ? eth : s.ethanolPct) / 100.0, 0.0, 1.0);
+            double e = std::min(std::max((eth == eth ? eth : s.ethanolPct) / 100.0, 0.0), 1.0);
             double cycleMs = 120000.0 / std::max(1.0, pt.rpm), duty = NaN;
             double idc = val(log, i, cI), pw = val(log, i, cP);
             if (idc == idc) duty = idc / 100.0 - s.latencyMs / cycleMs;
