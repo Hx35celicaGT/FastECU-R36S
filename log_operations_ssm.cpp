@@ -9395,7 +9395,7 @@ static QString r36sControlsHtml()
             { "Space",          "Select",              "Log list (also File > Open log)" },
             { "S or M, or right-click", "FN + A, or X", "Math channels: add / edit / test (same list as Logger Setup > Math). Also Edit > Math channels" },
             { "Ctrl+H or V",    "FN + X",              "View values: pick which values are in the list (hidden ones stay in the log). Also Edit > View values" },
-            { "Ctrl+D",         "FN + D-pad up",
+            { "Ctrl+D",         "FN + D-pad up",           "Dyno view (HP / ft-lb of each full-throttle pull). In it: Left / Right = RPM line, Up / Down = pull, S = Dyno settings, Esc / B = back" },
             { "Esc",            "B",                   "Close the setup / log list" },
         } },
         { "Desktop 3: 2D / 3D graph", {
