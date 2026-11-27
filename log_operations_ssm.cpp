@@ -6156,6 +6156,180 @@ static void r36sDynoReport(QWidget *parent, const R36SCsvData &d)
     txt += "\nSettings: " + path + (had ? "" : "  (new - edit injectors, fuel, MAF scale)");
     QMessageBox::information(parent, "Dyno pulls", txt);
 }
+// ===== R36S: Dyno settings (Edit > Dyno settings..., S in the dyno view) =====
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QVBoxLayout>
+#include <QScrollArea>
+#include <QSpinBox>
+#include <QDoubleSpinBox>
+#include <QComboBox>
+#include <QCheckBox>
+#include <QLabel>
+#include <QScreen>
+#include <QGuiApplication>
+ 
+// Returns true when OK was pressed (dyno_setup.txt saved)
+static bool r36sDynoSettings(QWidget *parent, const R36SCsvData &d)
+{
+    const QString path = R36S_FILES_DIR + "dyno_setup.txt";
+    r36sdyno::Setup s;
+    s.load(path.toStdString());
+    std::vector<std::string> names;
+    for (const QString &n : d.names)
+        names.push_back(n.toStdString());
+    s.guessColumns(names);
+ 
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Dyno settings - " + path);
+    QWidget *page = new QWidget;
+    QFormLayout *form = new QFormLayout(page);
+ 
+    auto dbl = [](double v, double lo, double hi, int dec, double step) {
+        QDoubleSpinBox *b = new QDoubleSpinBox;
+        b->setRange(lo, hi);
+        b->setDecimals(dec);
+        b->setSingleStep(step);
+        b->setValue(v);
+        return b;
+    };
+    auto colBox = [&](const std::string &cur) {
+        QComboBox *c = new QComboBox;
+        c->addItem("(none)");
+        for (const QString &n : d.names)
+            c->addItem(n);
+        int i = c->findText(QString::fromStdString(cur));
+        c->setCurrentIndex(i > 0 ? i : 0);
+        return c;
+    };
+    auto head = [&](const QString &t) {
+        QLabel *l = new QLabel("<b>" + t + "</b>");
+        form->addRow(l);
+    };
+    auto colText = [](QComboBox *c) { return c->currentIndex() > 0 ? c->currentText().toStdString() : std::string(); };
+ 
+    head("Engine / fuel");
+    QSpinBox *cyl = new QSpinBox;
+    cyl->setRange(1, 16);
+    cyl->setValue(s.cylinders);
+    form->addRow("Cylinders", cyl);
+    QDoubleSpinBox *injCc = dbl(s.injCc, 50, 5000, 0, 10);         form->addRow("Injector size (cc/min)", injCc);
+    QDoubleSpinBox *rated = dbl(s.injRatedPsi, 10, 150, 1, 0.5);   form->addRow("Injector rated at (psi)", rated);
+    QDoubleSpinBox *base = dbl(s.basePsi, 10, 150, 1, 0.5);        form->addRow("Base fuel pressure (psi)", base);
+    QDoubleSpinBox *lat = dbl(s.latencyMs, 0, 5, 2, 0.05);         form->addRow("Injector latency (ms)", lat);
+    QDoubleSpinBox *eth = dbl(s.ethanolPct, 0, 100, 0, 1);         form->addRow("Ethanol % (if not logged)", eth);
+    QDoubleSpinBox *mafSc = dbl(s.mafScale, 0.1, 10, 2, 0.5);      form->addRow("MAF scale (2 = half scale)", mafSc);
+    QDoubleSpinBox *mafV = dbl(s.mafMaxV, 1, 5.5, 2, 0.05);        form->addRow("MAF max voltage", mafV);
+    QDoubleSpinBox *bsfc = dbl(s.bsfc, 0, 2, 2, 0.01);             form->addRow("BSFC (0 = auto from fuel)", bsfc);
+    QDoubleSpinBox *loss = dbl(s.drivetrainLossPct, 0, 50, 1, 1);  form->addRow("Drivetrain loss % (crank est.)", loss);
+ 
+    head("Log columns");
+    QComboBox *cRpm = colBox(s.colRpm);            form->addRow("RPM", cRpm);
+    QComboBox *cThr = colBox(s.colThrottle);       form->addRow("Throttle / pedal", cThr);
+    QComboBox *cMaf = colBox(s.colMaf);            form->addRow("MAF (g/s)", cMaf);
+    QComboBox *cMafV = colBox(s.colMafV);          form->addRow("MAF voltage", cMafV);
+    QComboBox *cIdc = colBox(s.colIdc);            form->addRow("Injector duty (%)", cIdc);
+    QComboBox *cPw = colBox(s.colPw);              form->addRow("Injector pulse width (ms)", cPw);
+    QComboBox *cWb = colBox(s.colWideband);        form->addRow("Wideband (AFR or lambda)", cWb);
+    QComboBox *cEth = colBox(s.colEthanol);        form->addRow("Ethanol % column", cEth);
+    QComboBox *cFp = colBox(s.colFuelPressure);    form->addRow("Fuel pressure column", cFp);
+ 
+    head("Dyno");
+    QDoubleSpinBox *trig = dbl(s.triggerPct, 10, 100, 0, 5);       form->addRow("Throttle trigger (%)", trig);
+    QDoubleSpinBox *axis = dbl(s.axisMax, 50, 2000, 0, 50);        form->addRow("Axis max (HP and ft-lb)", axis);
+    QSpinBox *smooth = new QSpinBox;
+    smooth->setRange(0, 10);
+    smooth->setValue(s.smoothing);
+    form->addRow("Smoothing (rows each side)", smooth);
+    QComboBox *mainM = new QComboBox;
+    QCheckBox *show[r36sdyno::N_METHODS];
+    for (int m = 0; m < r36sdyno::N_METHODS; m++)
+    {
+        mainM->addItem(r36sdyno::methodName(m));
+        show[m] = new QCheckBox(QString("Show ") + r36sdyno::methodName(m));
+        show[m]->setChecked(s.shown[m]);
+        form->addRow(show[m]);
+    }
+    mainM->setCurrentIndex(s.mainMethod);
+    form->addRow("Main method (thick line)", mainM);
+    QComboBox *pg[4];
+    for (int k = 0; k < 4; k++)
+    {
+        pg[k] = colBox(k < (int)s.paramGraph.size() ? s.paramGraph[k] : std::string());
+        form->addRow(QString("Parameter graph %1").arg(k + 1), pg[k]);
+    }
+    form->addRow(new QLabel("(all four (none) = wideband, boost, timing picked by themselves)"));
+ 
+    head("Calibration (Dyno Calibrator or by hand)");
+    QDoubleSpinBox *coef[r36sdyno::N_METHODS];
+    for (int m = 0; m < r36sdyno::N_METHODS; m++)
+    {
+        coef[m] = dbl(s.coef[m], 0, 10, 4, 0.01);
+        form->addRow(QString("%1 coefficient (0 = not calibrated)").arg(r36sdyno::methodName(m)), coef[m]);
+    }
+    QDoubleSpinBox *hp50 = dbl(s.hpAt50, 0, 200, 1, 0.5);          form->addRow("Road load HP @ 50 mph", hp50);
+    QDoubleSpinBox *dcor = dbl(s.dynoCorrection, 0.1, 5, 3, 0.01); form->addRow("Dyno correction", dcor);
+ 
+    QScrollArea *scroll = new QScrollArea;
+    scroll->setWidget(page);
+    scroll->setWidgetResizable(true);
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    QVBoxLayout *v = new QVBoxLayout(&dlg);
+    v->addWidget(scroll);
+    v->addWidget(buttons);
+    QScreen *scr = parent ? parent->screen() : QGuiApplication::primaryScreen();
+    QRect av = scr ? scr->availableGeometry() : QRect(0, 0, 640, 480);
+    if (av.width() <= 800 || av.height() <= 600)
+        dlg.setGeometry(av);                   // R36S: whole screen, scrolls
+    else
+        dlg.resize(620, 700);
+    if (dlg.exec() != QDialog::Accepted)
+        return false;
+ 
+    s.cylinders = cyl->value();
+    s.injCc = injCc->value();
+    s.injRatedPsi = rated->value();
+    s.basePsi = base->value();
+    s.latencyMs = lat->value();
+    s.ethanolPct = eth->value();
+    s.mafScale = mafSc->value();
+    s.mafMaxV = mafV->value();
+    s.bsfc = bsfc->value();
+    s.drivetrainLossPct = loss->value();
+    s.colRpm = colText(cRpm);
+    s.colThrottle = colText(cThr);
+    s.colMaf = colText(cMaf);
+    s.colMafV = colText(cMafV);
+    s.colIdc = colText(cIdc);
+    s.colPw = colText(cPw);
+    s.colWideband = colText(cWb);
+    s.colEthanol = colText(cEth);
+    s.colFuelPressure = colText(cFp);
+    s.triggerPct = trig->value();
+    s.axisMax = axis->value();
+    s.smoothing = smooth->value();
+    s.mainMethod = mainM->currentIndex();
+    for (int m = 0; m < r36sdyno::N_METHODS; m++)
+    {
+        s.shown[m] = show[m]->isChecked();
+        s.coef[m] = coef[m]->value();
+    }
+    s.paramGraph.clear();
+    for (int k = 0; k < 4; k++)
+        if (pg[k]->currentIndex() > 0)
+            s.paramGraph.push_back(pg[k]->currentText().toStdString());
+    s.hpAt50 = hp50->value();
+    s.dynoCorrection = dcor->value();
+    if (!s.save(path.toStdString()))
+    {
+        QMessageBox::warning(parent, "Dyno settings", "Could not save " + path);
+        return false;
+    }
+    return true;
+}
 // ===== R36S: dyno view (Edit > Dyno view...) - first version, its own window =====
 #include <QDialog>
 #include <QPainter>
@@ -6167,6 +6341,7 @@ static void r36sDynoReport(QWidget *parent, const R36SCsvData &d)
 class R36SDynoView : public QDialog
 {
 public:
+    bool wantSettings = false;                 // S pressed: open Dyno settings, then this view again
     R36SDynoView(QWidget *parent, const R36SCsvData &d) : QDialog(parent)
     {
         for (const QString &name : d.names)
@@ -6260,7 +6435,8 @@ protected:
             if (!par.isNull())
                 p.drawLine(QPointF(X(r), par.top()), QPointF(X(r), par.bottom()));
             p.setPen(QColor(170, 170, 180));
-            p.drawText(QRectF(X(r) - 40, bottom + 2, 80, lh), Qt::AlignCenter, QString::number(r, 'f', 0));
+            if (X(r) + fontMetrics().horizontalAdvance(QString::number(r, 'f', 0)) / 2.0 <= width() - 2)
+                p.drawText(QRectF(X(r) - 40, bottom + 2, 80, lh), Qt::AlignCenter, QString::number(r, 'f', 0));
         }
         for (double v = 0; v <= ymax + 0.1; v += ystep)
         {
@@ -6317,9 +6493,11 @@ protected:
                 for (int r = pl.firstRow + 1; r <= pl.lastRow; r++)
                     p.drawLine(QPointF(X(pl.pts[r - 1 - pl.firstRow].rpm), PY(log.rows[r - 1][c])),
                                QPointF(X(pl.pts[r - pl.firstRow].rpm), PY(log.rows[r][c])));
-                p.drawText(QRect(par.left() + 6, par.top() + 2 + (int)k * lh, par.width() - 12, lh), Qt::AlignLeft | Qt::AlignVCenter,
-                           QString("%1: %2").arg(QString::fromStdString(log.names[c]))
-                               .arg(log.rows[pl.firstRow + ci][c], 0, 'f', 2));
+                const QString legend = QString("%1: %2").arg(QString::fromStdString(log.names[c]))
+                                           .arg(log.rows[pl.firstRow + ci][c], 0, 'f', 2);
+                const QRect lr(par.left() + 4, par.top() + 2 + (int)k * lh, fontMetrics().horizontalAdvance(legend) + 8, lh);
+                p.fillRect(lr, QColor(18, 18, 22, 215));
+                p.drawText(lr.adjusted(4, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, legend);
             }
         }
  
@@ -6345,6 +6523,7 @@ protected:
         case Qt::Key_Right: if (cur + 1 < (int)pulls.size()) pickPull(cur + 1); break;
         case Qt::Key_Up:    cursor++; break;
         case Qt::Key_Down:  cursor--; break;
+        case Qt::Key_S:     wantSettings = true; accept(); return;
         default: QDialog::keyPressEvent(e); return;      // Esc (B) closes
         }
         if (!pulls.empty())
@@ -6511,7 +6690,19 @@ public:
     void showTableCycle() { cycleTable(); }
     void showTableViews() { openTableViews(); }
     void showDynoPulls() { r36sDynoReport(this, data()); }   // R36S: Edit > Dyno pulls in this log  
-    void showDynoView() { R36SDynoView dv(this, data()); dv.exec(); }   // R36S: Edit > Dyno view
+        // R36S: Edit > Dyno view (S inside it = Dyno settings, then the view again)
+    void showDynoView()
+    {
+        for (;;)
+        {
+            R36SDynoView dv(this, data());
+            dv.exec();
+            if (!dv.wantSettings)
+                return;
+            r36sDynoSettings(this, data());
+        }
+    }
+    void showDynoSettings() { r36sDynoSettings(this, data()); }   // R36S: Edit > Dyno settings
     void tableSent() { tableArrived(); }
     // Edit > Quick views... / Next quick view
     void showQuickViews() { openQuickViews(); }
@@ -8748,7 +8939,14 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
         edit->addSeparator();
         QAction *tableView = edit->addAction("Table view on / off   (FN+B)");
         QAction *tableViews = edit->addAction("Table views...");
-                QAction *dynoView = edit->addAction("Dyno view...");
+                        QAction *dynoView = edit->addAction("Dyno view...   (Ctrl+D)");
+        dynoView->setShortcut(QKeySequence("Ctrl+D"));
+        dynoView->setShortcutContext(Qt::WindowShortcut);
+        QAction *dynoSettings = edit->addAction("Dyno settings...");
+        QObject::connect(dynoSettings, &QAction::triggered, dynoSettings, []() {
+            if (r36sCsvViewer)
+                r36sCsvViewer->showDynoSettings();
+        });
         QObject::connect(dynoView, &QAction::triggered, dynoView, []() {
             if (r36sCsvViewer)
                 r36sCsvViewer->showDynoView();
@@ -9185,6 +9383,7 @@ static QString r36sControlsHtml()
             { "Space",          "Select",              "Log list (also File > Open log)" },
             { "S or M, or right-click", "FN + A, or X", "Math channels: add / edit / test (same list as Logger Setup > Math). Also Edit > Math channels" },
             { "Ctrl+H or V",    "FN + X",              "View values: pick which values are in the list (hidden ones stay in the log). Also Edit > View values" },
+            { "Ctrl+D",         "Edit menu",           "Dyno view (HP / ft-lb of each full-throttle pull). In it: Left / Right = pull, Up / Down = RPM line, S = Dyno settings, Esc / B = back" },
             { "Esc",            "B",                   "Close the setup / log list" },
         } },
         { "Desktop 3: 2D / 3D graph", {
