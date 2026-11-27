@@ -6377,15 +6377,17 @@ public:
         else
             resize(1000, 700);
         setFocusPolicy(Qt::StrongFocus);
+        QPalette pal = palette();
+        pal.setColor(QPalette::Mid, QColor(160, 160, 160));   // same grid grey as the CSV viewer
+        setPalette(pal);
     }
- 
+
 protected:
     void paintEvent(QPaintEvent *) override
     {
         QPainter p(this);
-        p.fillRect(rect(), QColor(18, 18, 22));
-        p.setRenderHint(QPainter::Antialiasing);
-        p.setPen(Qt::white);
+        p.fillRect(rect(), palette().base());
+        p.setPen(palette().text().color());
         const int lh = fontMetrics().height();
         if (pulls.empty())
         {
@@ -6426,7 +6428,7 @@ protected:
         auto Y = [&](double v) { return dyno.bottom() - v / ymax * dyno.height(); };
  
         // grid
-        QPen grid(QColor(60, 60, 70));
+        QPen grid(palette().mid().color());
         const double xstep = hi - lo > 4000 ? 1000 : 500, ystep = ymax > 400 ? 100 : 50;
         for (double r = lo; r <= hi + 1; r += xstep)
         {
@@ -6434,7 +6436,7 @@ protected:
             p.drawLine(QPointF(X(r), dyno.top()), QPointF(X(r), dyno.bottom()));
             if (!par.isNull())
                 p.drawLine(QPointF(X(r), par.top()), QPointF(X(r), par.bottom()));
-            p.setPen(QColor(170, 170, 180));
+            p.setPen(palette().text().color());
             if (X(r) + fontMetrics().horizontalAdvance(QString::number(r, 'f', 0)) / 2.0 <= width() - 2)
                 p.drawText(QRectF(X(r) - 40, bottom + 2, 80, lh), Qt::AlignCenter, QString::number(r, 'f', 0));
         }
@@ -6442,12 +6444,13 @@ protected:
         {
             p.setPen(grid);
             p.drawLine(QPointF(dyno.left(), Y(v)), QPointF(dyno.right(), Y(v)));
-            p.setPen(QColor(170, 170, 180));
+            p.setPen(palette().text().color());
             p.drawText(QRectF(0, Y(v) - lh / 2.0, left - 6, lh), Qt::AlignRight | Qt::AlignVCenter, QString::number(v, 'f', 0));
         }
-        p.setPen(QColor(90, 90, 100));
+        p.setPen(palette().mid().color());
         p.drawRect(dyno);
  
+        p.setRenderHint(QPainter::Antialiasing);   // smooth curves; the grid and frame above stay crisp
         // curves: main method thick, other shown methods thin dashed; Airflow dotted where MAF at max
         for (int m = 0; m < r36sdyno::N_METHODS; m++)
         {
@@ -6455,7 +6458,7 @@ protected:
                 continue;
             for (int which = 0; which < 2; which++)    // 0 = HP, 1 = ft-lb
             {
-                QColor col = which == 0 ? QColor(235, 80, 60) : QColor(70, 140, 245);
+                QColor col = which == 0 ? r36sCsvColor(1) : r36sCsvColor(0);
                 for (size_t i = 1; i < pl.pts.size(); i++)
                 {
                     const r36sdyno::Point &a = pl.pts[i - 1], &b = pl.pts[i];
@@ -6472,11 +6475,13 @@ protected:
         }
  
         // parameter graph: each value on its own scale, names + values at the RPM line
-        static const QColor pc[] = { QColor(240, 200, 60), QColor(80, 220, 120), QColor(200, 120, 240), QColor(240, 140, 60) };
+        const QColor pc[] = { r36sCsvColor(2), r36sCsvColor(3), r36sCsvColor(4), r36sCsvColor(5) };
         if (!par.isNull())
         {
-            p.setPen(QColor(90, 90, 100));
+            p.setRenderHint(QPainter::Antialiasing, false);   // crisp frame
+            p.setPen(palette().mid().color());
             p.drawRect(par);
+            p.setRenderHint(QPainter::Antialiasing);
             for (size_t k = 0; k < params.size(); k++)
             {
                 const int c = params[k];
@@ -6496,21 +6501,23 @@ protected:
                 const QString legend = QString("%1: %2").arg(QString::fromStdString(log.names[c]))
                                            .arg(log.rows[pl.firstRow + ci][c], 0, 'f', 2);
                 const QRect lr(par.left() + 4, par.top() + 2 + (int)k * lh, fontMetrics().horizontalAdvance(legend) + 8, lh);
-                p.fillRect(lr, QColor(18, 18, 22, 215));
+                QColor lb = palette().base().color();
+                lb.setAlpha(215);
+                p.fillRect(lr, lb);
                 p.drawText(lr.adjusted(4, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, legend);
             }
         }
  
         // RPM line through both graphs, dots on the main HP / ft-lb
         const double cx = X(cp.rpm);
-        p.setPen(QPen(Qt::white, 1, Qt::DotLine));
+        p.setPen(QPen(palette().text().color(), 1, Qt::DotLine));
         p.drawLine(QPointF(cx, dyno.top()), QPointF(cx, par.isNull() ? dyno.bottom() : par.bottom()));
         p.setPen(Qt::NoPen);
         if (cp.hp[m0] == cp.hp[m0])
         {
-            p.setBrush(QColor(235, 80, 60));
+            p.setBrush(r36sCsvColor(1));
             p.drawEllipse(QPointF(cx, Y(cp.hp[m0])), 4, 4);
-            p.setBrush(QColor(70, 140, 245));
+            p.setBrush(r36sCsvColor(0));
             p.drawEllipse(QPointF(cx, Y(cp.tq[m0])), 4, 4);
         }
     }
@@ -6519,10 +6526,10 @@ protected:
     {
         switch (e->key())
         {
-        case Qt::Key_Left:  if (cur > 0) pickPull(cur - 1); break;
-        case Qt::Key_Right: if (cur + 1 < (int)pulls.size()) pickPull(cur + 1); break;
-        case Qt::Key_Up:    cursor++; break;
-        case Qt::Key_Down:  cursor--; break;
+        case Qt::Key_Up:    if (cur > 0) pickPull(cur - 1); break;
+        case Qt::Key_Down:  if (cur + 1 < (int)pulls.size()) pickPull(cur + 1); break;
+        case Qt::Key_Right: cursor++; break;
+        case Qt::Key_Left:  cursor--; break;
         case Qt::Key_S:     wantSettings = true; accept(); return;
         default: QDialog::keyPressEvent(e); return;      // Esc (B) closes
         }
@@ -9383,7 +9390,7 @@ static QString r36sControlsHtml()
             { "Space",          "Select",              "Log list (also File > Open log)" },
             { "S or M, or right-click", "FN + A, or X", "Math channels: add / edit / test (same list as Logger Setup > Math). Also Edit > Math channels" },
             { "Ctrl+H or V",    "FN + X",              "View values: pick which values are in the list (hidden ones stay in the log). Also Edit > View values" },
-            { "Ctrl+D",         "Edit menu",           "Dyno view (HP / ft-lb of each full-throttle pull). In it: Left / Right = pull, Up / Down = RPM line, S = Dyno settings, Esc / B = back" },
+            { "Ctrl+D",         "Edit menu",           "Dyno view (HP / ft-lb of each full-throttle pull). In it: Left / Right = RPM line, Up / Down = pull, S = Dyno settings, Esc / B = back" },
             { "Esc",            "B",                   "Close the setup / log list" },
         } },
         { "Desktop 3: 2D / 3D graph", {
