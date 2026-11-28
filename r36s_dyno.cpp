@@ -13,7 +13,7 @@ static const double NaN = std::nan("");
 
 const char *methodName(int m)
 {
-    static const char *n[] = { "Airflow", "Fuel + wideband", "Fuel / BSFC" };
+    static const char *n[] = { "Airflow", "Fuel + wideband", "Fuel / BSFC", "Acceleration" };
     return m >= 0 && m < N_METHODS ? n[m] : "?";
 }
 
@@ -31,7 +31,7 @@ static std::string lower(std::string s)
 double Setup::factor(int m) const
 {
     if (coef[m] > 0) return coef[m];
-    return m == FUEL_BSFC ? 1.0 : 1.25;
+    return m == FUEL_BSFC || m == ACCEL ? 1.0 : 1.25;
 }
 
 // ---------------------------------------------------------------- dyno_setup.txt
@@ -60,6 +60,11 @@ bool Setup::load(const std::string &path)
         else if (k == "maf_max_v") mafMaxV = d;
         else if (k == "bsfc") bsfc = d;
         else if (k == "drivetrain_loss_pct") drivetrainLossPct = d;
+        else if (k == "weight_lb") weightLb = d;
+        else if (k == "cd") cd = d;
+        else if (k == "frontal_area_m2") frontalM2 = d;
+        else if (k == "rolling_resistance") crr = d;
+        else if (k == "col_speed") colSpeed = v;
         else if (k == "col_rpm") colRpm = v;
         else if (k == "col_throttle") colThrottle = v;
         else if (k == "col_maf") colMaf = v;
@@ -79,6 +84,7 @@ bool Setup::load(const std::string &path)
         else if (k == "coef_airflow") coef[AIRFLOW] = d;
         else if (k == "coef_fuel_wideband") coef[FUEL_WB] = d;
         else if (k == "coef_fuel_bsfc") coef[FUEL_BSFC] = d;
+        else if (k == "coef_acceleration") coef[ACCEL] = d;
         else if (k == "road_hp_at_50") hpAt50 = d;
         else if (k == "road_a") roadA = d;
         else if (k == "road_c") roadC = d;
@@ -94,22 +100,25 @@ bool Setup::save(const std::string &path) const
     std::string sh;
     for (int m = 0; m < N_METHODS; m++) if (shown[m]) sh += char('0' + m);
     f << "# FastECU dyno setup (Edit > Dyno settings). Travels with the car in Send / Receive zip.\n"
-      << "# Methods: 0 = Airflow, 1 = Fuel + wideband, 2 = Fuel / BSFC\n"
+      << "# Methods: 0 = Airflow, 1 = Fuel + wideband, 2 = Fuel / BSFC, 3 = Acceleration\n"
       << "cylinders = " << cylinders << "\ninjector_cc = " << injCc
       << "\ninjector_rated_psi = " << injRatedPsi << "\nbase_fuel_psi = " << basePsi
       << "\nlatency_ms = " << latencyMs << "\nethanol_pct = " << ethanolPct
       << "\nmaf_scale = " << mafScale << "\nmaf_max_v = " << mafMaxV << "\nbsfc = " << bsfc
       << "\ndrivetrain_loss_pct = " << drivetrainLossPct
+      << "\nweight_lb = " << weightLb << "\ncd = " << cd << "\nfrontal_area_m2 = " << frontalM2
+      << "\nrolling_resistance = " << crr
       << "\ncol_rpm = " << colRpm << "\ncol_throttle = " << colThrottle << "\ncol_maf = " << colMaf
       << "\ncol_maf_v = " << colMafV << "\ncol_idc = " << colIdc << "\ncol_pulse_width = " << colPw
       << "\ncol_wideband = " << colWideband << "\ncol_ethanol = " << colEthanol
-      << "\ncol_fuel_pressure = " << colFuelPressure
+      << "\ncol_fuel_pressure = " << colFuelPressure << "\ncol_speed = " << colSpeed
       << "\ntrigger_pct = " << triggerPct << "\naxis_max = " << axisMax << "\nsmoothing = " << smoothing
       << "\nmain_method = " << mainMethod << "\nshown = " << sh << "\n";
     for (const std::string &p : paramGraph) f << "param_graph = " << p << "\n";
     f << "# Calibration (Dyno Calibrator or by hand; 0 = not calibrated)\n"
       << "coef_airflow = " << coef[AIRFLOW] << "\ncoef_fuel_wideband = " << coef[FUEL_WB]
-      << "\ncoef_fuel_bsfc = " << coef[FUEL_BSFC] << "\nroad_hp_at_50 = " << hpAt50
+      << "\ncoef_fuel_bsfc = " << coef[FUEL_BSFC] << "\ncoef_acceleration = " << coef[ACCEL]
+      << "\nroad_hp_at_50 = " << hpAt50
       << "\nroad_a = " << roadA << "\nroad_c = " << roadC << "\ndyno_correction = " << dynoCorrection << "\n";
     return (bool)f;
 }
@@ -136,6 +145,7 @@ void Setup::guessColumns(const std::vector<std::string> &names)
     pick(colWideband, { "wideband" });
     pick(colEthanol, { "ethanol" });
     pick(colFuelPressure, { "fuel pressure" });
+    pick(colSpeed, { "speed (arduino)", "vehicle speed" });
 }
 
 // ---------------------------------------------------------------- log
@@ -158,6 +168,7 @@ bool Log::loadCsv(const std::string &path)
     if (!std::getline(f, line)) return false;
     std::stringstream hs(line);
     for (std::string c; std::getline(hs, c, ',');) { c = trim(c); if (!c.empty()) names.push_back(c); }
+    const bool timeFirst = !names.empty() && lower(names[0]).compare(0, 4, "time") == 0;
     while (std::getline(f, line))
     {
         if (trim(line).empty()) continue;
@@ -171,6 +182,7 @@ bool Log::loadCsv(const std::string &path)
             double d = std::strtod(c.c_str(), &end);
             if (!c.empty() && end && *end == 0) r[i] = d;
         }
+        if (timeFirst) time.push_back(r[0]);
         rows.push_back(r);
     }
     return true;
@@ -182,7 +194,8 @@ static double val(const Log &l, int row, int c) { return c < 0 ? NaN : l.rows[ro
 
 std::string hpLabel(const Setup &s, int m)
 {
-    if (!s.calibrated(m)) return "Estimated HP (not calibrated)";
+    if (m == ACCEL && s.drivetrainLossPct <= 0) return "WHP (from acceleration)";
+    if (m != ACCEL && !s.calibrated(m)) return "Estimated HP (not calibrated)";
     if (s.drivetrainLossPct > 0)
     {
         char b[64];
@@ -198,7 +211,20 @@ std::vector<Pull> findPulls(const Log &log, const Setup &s0, int minRows)
     s.guessColumns(log.names);
     const int cR = log.col(s.colRpm), cT = log.col(s.colThrottle), cM = log.col(s.colMaf),
               cMV = log.col(s.colMafV), cI = log.col(s.colIdc), cP = log.col(s.colPw),
-              cW = log.col(s.colWideband), cE = log.col(s.colEthanol), cF = log.col(s.colFuelPressure);
+              cW = log.col(s.colWideband), cE = log.col(s.colEthanol), cF = log.col(s.colFuelPressure),
+              cS = log.col(s.colSpeed);
+    // time in seconds: the log's time column, ms when its steps are big (RomRaider "Time (msec)")
+    std::vector<double> tsec;
+    if (log.time.size() == log.rows.size() && log.rows.size() > 2)
+    {
+        std::vector<double> dt;
+        for (size_t i = 1; i < log.time.size(); i++) dt.push_back(log.time[i] - log.time[i - 1]);
+        std::sort(dt.begin(), dt.end());
+        const double scale = dt[dt.size() / 2] > 20 ? 0.001 : 1.0;
+        for (double t : log.time) tsec.push_back(t * scale);
+    }
+    const bool accelOk = s.weightLb > 0 && cS >= 0 && !tsec.empty();
+    const double kmh = lower(s.colSpeed).find("km") != std::string::npos ? 1.0 / 3.6 : 0.44704;   // -> m/s
     std::vector<Pull> out;
     if (cR < 0 || cT < 0) return out;
 
@@ -271,6 +297,32 @@ std::vector<Pull> findPulls(const Log &log, const Setup &s0, int minRows)
             if (s.drivetrainLossPct > 0)
                 for (int m = 0; m < N_METHODS; m++) pt.hp[m] /= (1 - s.drivetrainLossPct / 100.0);
             raw.push_back(pt);
+        }
+        // Acceleration: speed smoothed by a straight-line fit over +-k rows -> speed + acceleration
+        if (accelOk)
+        {
+            // window in TIME, not rows: logs run 3 to 15+ rows a second. +-1.0 s, +0.15 s per smoothing step
+            const double hw = 1.0 + 0.15 * s.smoothing;
+            const double mass = s.weightLb * 0.45359, rho = 1.2, g = 9.81;
+            for (int i = rg.first; i <= rg.second; i++)
+            {
+                int a = i, b = i;
+                while (a > rg.first && tsec[i] - tsec[a - 1] <= hw) a--;
+                while (b < rg.second && tsec[b + 1] - tsec[i] <= hw) b++;
+                double mt = 0, mv = 0; int nn = 0;
+                for (int j = a; j <= b; j++) { double v = val(log, j, cS); if (v == v) { mt += tsec[j]; mv += v * kmh; nn++; } }
+                if (nn < 3) continue;
+                mt /= nn; mv /= nn;
+                double sxy = 0, sxx = 0;
+                for (int j = a; j <= b; j++) { double v = val(log, j, cS); if (v == v) { sxy += (tsec[j] - mt) * (v * kmh - mv); sxx += (tsec[j] - mt) * (tsec[j] - mt); } }
+                if (sxx <= 0) continue;
+                const double acc = sxy / sxx, v = mv + acc * (tsec[i] - mt);
+                double w = mass * acc * v + 0.5 * rho * s.cd * s.frontalM2 * v * v * v + s.crr * mass * g * v;
+                double hp = w / 745.7 * s.factor(ACCEL);
+                if (s.drivetrainLossPct > 0) hp /= (1 - s.drivetrainLossPct / 100.0);
+                raw[i - rg.first].hp[ACCEL] = hp;
+                p.has[ACCEL] = true;
+            }
         }
         if (cW >= 0 && !wbOk) p.note = "wideband column is all zeros: Fuel / BSFC used instead";
         // 3. smooth (+/- smoothing rows), torque

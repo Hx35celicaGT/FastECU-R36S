@@ -6111,6 +6111,7 @@ static void r36sDynoReport(QWidget *parent, const R36SCsvData &d)
         log.names.push_back(name.toStdString());
     const int n = d.rows();
     log.rows.assign(n, std::vector<double>(log.names.size(), 0.0));
+    log.time.assign(d.time.begin(), d.time.end());   // R36S: time for the Acceleration method
     for (int c = 0; c < (int)log.names.size() && c < d.cols.size(); c++)
         for (int r = 0; r < n && r < d.cols.at(c).size(); r++)
             log.rows[r][c] = d.cols.at(c).at(r);
@@ -6223,7 +6224,12 @@ static bool r36sDynoSettings(QWidget *parent, const R36SCsvData &d)
     QDoubleSpinBox *mafV = dbl(s.mafMaxV, 1, 5.5, 2, 0.05);        form->addRow("MAF max voltage", mafV);
     QDoubleSpinBox *bsfc = dbl(s.bsfc, 0, 2, 2, 0.01);             form->addRow("BSFC (0 = auto from fuel)", bsfc);
     QDoubleSpinBox *loss = dbl(s.drivetrainLossPct, 0, 50, 1, 1);  form->addRow("Drivetrain loss % (crank est.)", loss);
- 
+    
+    head("Car (Acceleration method)");
+    QDoubleSpinBox *wt = dbl(s.weightLb, 0, 10000, 0, 25);         form->addRow("Weight with driver + fuel (lb, 0 = off)", wt);
+    QDoubleSpinBox *cdB = dbl(s.cd, 0.1, 1.5, 3, 0.01);            form->addRow("Drag coefficient Cd", cdB);
+    QDoubleSpinBox *area = dbl(s.frontalM2, 0.5, 5, 2, 0.05);      form->addRow("Frontal area (m^2)", area);
+    QDoubleSpinBox *crrB = dbl(s.crr, 0, 0.05, 4, 0.001);          form->addRow("Rolling resistance", crrB); 
     head("Log columns");
     QComboBox *cRpm = colBox(s.colRpm);            form->addRow("RPM", cRpm);
     QComboBox *cThr = colBox(s.colThrottle);       form->addRow("Throttle / pedal", cThr);
@@ -6234,6 +6240,7 @@ static bool r36sDynoSettings(QWidget *parent, const R36SCsvData &d)
     QComboBox *cWb = colBox(s.colWideband);        form->addRow("Wideband (AFR or lambda)", cWb);
     QComboBox *cEth = colBox(s.colEthanol);        form->addRow("Ethanol % column", cEth);
     QComboBox *cFp = colBox(s.colFuelPressure);    form->addRow("Fuel pressure column", cFp);
+    QComboBox *cSpd = colBox(s.colSpeed);          form->addRow("Vehicle speed (mph, or km/h)", cSpd);
  
     head("Dyno");
     QDoubleSpinBox *trig = dbl(s.triggerPct, 10, 100, 0, 5);       form->addRow("Throttle trigger (%)", trig);
@@ -6299,7 +6306,11 @@ static bool r36sDynoSettings(QWidget *parent, const R36SCsvData &d)
     s.mafMaxV = mafV->value();
     s.bsfc = bsfc->value();
     s.drivetrainLossPct = loss->value();
-    s.colRpm = colText(cRpm);
+    s.colRpm = colText(cRpm);s.drivetrainLossPct = loss->value();
+    s.weightLb = wt->value();
+    s.cd = cdB->value();
+    s.frontalM2 = area->value();
+    s.crr = crrB->value();
     s.colThrottle = colText(cThr);
     s.colMaf = colText(cMaf);
     s.colMafV = colText(cMafV);
@@ -6308,6 +6319,7 @@ static bool r36sDynoSettings(QWidget *parent, const R36SCsvData &d)
     s.colWideband = colText(cWb);
     s.colEthanol = colText(cEth);
     s.colFuelPressure = colText(cFp);
+    s.colSpeed = colText(cSpd);
     s.triggerPct = trig->value();
     s.axisMax = axis->value();
     s.smoothing = smooth->value();
@@ -6348,6 +6360,7 @@ public:
             log.names.push_back(name.toStdString());
         const int n = d.rows();
         log.rows.assign(n, std::vector<double>(log.names.size(), 0.0));
+        log.time.assign(d.time.begin(), d.time.end());   // R36S: time for the Acceleration method
         for (int c = 0; c < (int)log.names.size() && c < d.cols.size(); c++)
             for (int r = 0; r < n && r < d.cols.at(c).size(); r++)
                 log.rows[r][c] = d.cols.at(c).at(r);
