@@ -1747,7 +1747,7 @@ void r36sApplyLogSetup(FileActions::LogValuesStructure *lv, const QString &proto
     QString setupPath = dir.filePath("log_setup.txt");
     if (!QFile::exists(setupPath))
         r36sWriteTemplate(setupPath, lv, protocol);
-        r36sFormulaStart(ecuid);   // R36S: math lines go to log_setups/<ECU ID>_Formula.txt
+    r36sFormulaStart(ecuid);   // R36S: math lines go to log_setups/<ECU ID>_Formula.txt
 
     QStringList display, logged, switches, notFound, notes;
     QList<QPair<QString, QString> > entries;   // (kind, key) in file order
@@ -1964,7 +1964,7 @@ static QWidget *r36sPanel(QWidget *area)
         value->setTextFormat(Qt::RichText);
         for (QLabel *l : {title, value, minmax})
             l->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-            value->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);   // R36S: only the big number shrinks
+        value->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);   // R36S: only the big number shrinks
         v->addWidget(title);
         v->addWidget(value, 1);
         v->addWidget(minmax);
@@ -3710,8 +3710,9 @@ void MainWindow::log_ssm_values()
     QByteArray output;
     QByteArray received;
     uint16_t value_count = 0;
-
-    if (ecu_init_complete)// && !log_params_request_started)
+    Q_UNUSED(value_count);   // R36S: counted but not used (upstream code), keeps the build quiet
+ 
+    if (ecu_init_complete)
     {
         if (!logging_state)
         {
@@ -3828,6 +3829,8 @@ QString MainWindow::parse_log_params(QByteArray received, QString protocol)
         timer_elapsed = 1;
     double data_received = received.length();
     double log_speed = 1000.0f / timer_elapsed * data_received;
+    Q_UNUSED(value_index);   // R36S: unused in upstream code, keeps the build quiet
+    Q_UNUSED(log_speed);
 
     //emit LOG_D((uint16_t)log_speed << "values read per second:" << data_received << "bytes at" << timer_elapsed << "milliseconds", true, true);
 
@@ -3959,6 +3962,8 @@ void MainWindow::parse_log_value_list(QByteArray received, QString protocol)
 {
     uint16_t enabled_log_value_count = 0;
     uint16_t enabled_log_switch_count = 0;
+    Q_UNUSED(enabled_log_value_count);   // R36S: counted but not used (upstream code), keeps the build quiet
+    Q_UNUSED(enabled_log_switch_count);
     uint16_t log_value_count = logValues->log_value_id.length();
     uint16_t log_switch_count = logValues->log_switch_id.length();
 
@@ -6053,56 +6058,6 @@ static QString r36sCsvQuickViewsWindow(QWidget *parent, const QList<QPair<QStrin
 }
 // R36S: one graph of the CSV viewer: where it goes and the columns on it (side A first, then B)
 struct R36SCsvSlot { int g = 0; QRect box, head, plot; QList<int> ks; };
-    // ===== R36S: CSV viewer "Open another CSV..." (top row of the log list, Ctrl+O) =====
-    // Any CSV from any folder (Voryn's logs, a log copied from somewhere else ...).
-    // PC: the desktop's own file window. R36S: Qt's own file window, full screen, with ".." to go up
-    // a folder and FastECU-Files / datalogs / voryn_logs on the left (D-pad, Y = open, B = cancel,
-    // L1 / R1 = next / previous part). It starts in the folder used last (FastECU-Files/csv_other_folder.txt).
-    #include <QUrl>
-    #include <QAbstractItemView>
- 
-    static QString r36sCsvPickOtherFile(QWidget *parent)
-    {
-        const QString keep = R36S_FILES_DIR + "csv_other_folder.txt";
-        QString start;
-        {
-            QFile f(keep);
-            if (f.open(QIODevice::ReadOnly | QIODevice::Text))
-                start = QString::fromUtf8(f.readLine()).trimmed();
-        }
-        if (start.isEmpty() || !QDir(start).exists())
-            start = R36S_FILES_DIR + "datalogs";
-        QFileDialog dlg(parent, "Open another CSV log", start, "CSV logs (*.csv *.CSV);;All files (*)");
-        dlg.setFileMode(QFileDialog::ExistingFile);
-        dlg.setAcceptMode(QFileDialog::AcceptOpen);
-        QScreen *scr = (parent && parent->screen()) ? parent->screen() : QGuiApplication::primaryScreen();
-        QRect avail = scr ? scr->availableGeometry() : QRect(0, 0, 640, 480);
-        if (avail.width() <= 800 || avail.height() <= 600)   // R36S (same test as Help > Controls)
-        {
-            dlg.setOption(QFileDialog::DontUseNativeDialog, true);
-            dlg.setFilter(QDir::AllDirs | QDir::Files | QDir::NoDot);   // ".." listed: Y on it = up a folder
-            QList<QUrl> side;
-            for (const QString &d : { R36S_FILES_DIR, R36S_FILES_DIR + "datalogs", R36S_FILES_DIR + "voryn_logs" })
-                if (QDir(d).exists())
-                    side << QUrl::fromLocalFile(QDir(d).absolutePath());
-            dlg.setSidebarUrls(side);
-            dlg.setGeometry(avail);                  // the whole screen
-            if (QSplitter *split = dlg.findChild<QSplitter *>("splitter"))
-                split->setSizes({ avail.width() / 4, avail.width() * 3 / 4 });   // folder names readable
-            QTimer::singleShot(0, &dlg, [&dlg]() {   // D-pad starts in the file list, not the name box
-                if (QAbstractItemView *v = dlg.findChild<QAbstractItemView *>("treeView"))
-                    v->setFocus();
-            });
-        }
-        if (dlg.exec() != QDialog::Accepted || dlg.selectedFiles().isEmpty())
-            return QString();
-        QString path = dlg.selectedFiles().first();
-        QFile out(keep);
-        if (out.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
-            out.write((QFileInfo(path).absolutePath() + "\n").toUtf8());
-        return path;
-    }
-    // ===== end R36S CSV viewer "Open another CSV..." =====
     // ===== R36S: dyno - Edit > Dyno pulls in this log (first look, before the dyno screen) =====
 static void r36sDynoReport(QWidget *parent, const R36SCsvData &d)
 {
@@ -6527,7 +6482,7 @@ protected:
                     Qt::PenStyle st = m == m0 ? Qt::SolidLine : Qt::DashLine;
                     if (m == r36sdyno::AIRFLOW && (a.mafAtMax || b.mafAtMax))
                         st = Qt::DotLine;
-                        if (m == r36sdyno::ACCEL && (a.slip || b.slip))
+                    if (m == r36sdyno::ACCEL && (a.slip || b.slip))
                         st = Qt::DotLine;   // not locked in the gear: logged speed there
                     p.setPen(QPen(col, m == m0 ? 3 : 1, st));
                     p.drawLine(QPointF(X(a.rpm), Y(va)), QPointF(X(b.rpm), Y(vb)));
