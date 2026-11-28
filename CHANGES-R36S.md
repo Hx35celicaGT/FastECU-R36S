@@ -19,6 +19,9 @@ as GPLv3 section 5(a) requires. Changed code is marked with `// R36S:` comments.
 | `calibration_treewidget.cpp` | The Calibration Data list takes the D-pad after it is tapped; clear blue highlight on the selected item. |
 | `settings.cpp` | Settings window fits the 640 x 480 screen; toolbar icon size can be Auto (13 on a small screen, 32 on a PC). |
 | `config/fastecu.cfg` | Toolbar icon size defaults to Auto. |
+| `main.cpp` | A ROM file given on the command line opens at start (Tune Manager "Open in FastECU", Open With). |
+| `log_operations_ssm.cpp` (since 11-14) | CSV viewer: math channels shared with Logger Setup + math builder; Edit menu, View values, quick views, table view (Send To CSV Viewer), Formula file per ECU ID and ECU ID in CSV names, number box; Innovate ECF-1 and AEM on the Tactrix AUX; dyno (Edit > Dyno pulls / Dyno view / Dyno settings, Ctrl+D, FN + D-pad up); PC windows for the CSV viewer and 2D/3D. |
+| `menu_actions.cpp`, `mainwindow.cpp`, `mainwindow.h` (since 11-15) | Set value fixes (static-label tables, float writes, rounding, 16/32-bit byte order); inc/dec limits and step sizes; map cell colours; calibration list folders; Save calibration as (ID_revision_date_time); Undo map edits (Ctrl+Z / FN+Select); Send To CSV Viewer (F8). |
 
 ## Added files
 
@@ -28,6 +31,13 @@ as GPLv3 section 5(a) requires. Changed code is marked with `// R36S:` comments.
 | `r36s/FastECU-Files/`, `r36s/fastecu.cfg.template` | Folder layout for ROMs, definitions and datalogs, and first-start settings pointing FastECU at it. |
 | `r36s/FastECU-Data-Transfer-OFF.sh` | One-button toggle for Arch R's USB file transfer (MTP); renames itself to show ON/OFF. |
 | `r36s/gamepad_mouse/` | Turns the R36S buttons and sticks into a mouse and keyboard for FastECU. |
+| `r36s_dyno.h`, `r36s_dyno.cpp` | Dyno engine (plain C++11, no Qt): finds full-throttle pulls, HP / torque by Airflow, Fuel + wideband, Fuel / BSFC and Acceleration; reads / writes `dyno_setup.txt` in the car's folder. |
+| `tunemanager/` | Tune Manager: car projects (ROMs, logs, notes, picture), switching cars / None, Data Transfer screen (Send / Receive zip, tuning, definitions, whole card, device report), Settings screen on the R36S. |
+| `r36s/TuneManager.sh`, `r36s/Settings.sh`, `r36s/ShutDown.sh`, `r36s/Voryn.sh` | Ports menu launchers (CPU lock in each). |
+| `r36s/fastecu-transfer.sh` | All USB transfers (zip send / receive, tuning, definitions, whole card); finishes a transfer left on after a power-off. |
+| `r36s/r36s-settings.sh`, `r36s/r36s-report.sh` | Settings (volume, brightness, music, pointer speed, CPU limit ...) and the device report (start / end / transfer history). |
+| `r36s/vtkbd/` | Turns the console keyboard off so button presses don't print text between screens. |
+| `r36s/add-menu-entries.sh`, `r36s/remove-old-transfer-entries.sh` | Ports menu (gamelist) set-up and removal of the old transfer entries. |
 | `CHANGES-R36S.md` | This file. |
 | `.github/ISSUE_TEMPLATE/` | Test report form. |
 
@@ -44,3 +54,18 @@ The full history is in the git log (`git log d7198f1..`). In short:
 | 2026-10-21 | Copy/Paste Table, Send To Graph; turn the 3D graph. |
 | 2026-10-22 | Warning limits and math channels in Log values; live CSV graph; packaging for testers (`r36s/`). |
 | 2026-10-24 | Settings dialog fits 640x480, toolbar icon size Auto (13 on R36S, 32 on PC); 2D/3D graph crosshair, zoom and readout; calibration list D-pad (A ticks/unticks, Y opens, blue highlight, keeps its place); tapping a ticked map closes it; F6-F9 / FN + D-pad send to graph and Copy Table; Help > Controls (PC / R36S); gamepad_mouse FN + D-pad. |
+| 2026-10-25 | Tester config template: toolbar icon size Auto. |
+| 2026-11-04 to 11-05 | Arduino: `arduino_channels.txt` fallback for the isolated port, CH340 support; Arduino values listed after ECU values. |
+| 2026-11-06 to 11-07 | Logging freeze fix (Tactrix resync, gentler Nano reads); Tactrix jack: LM-2 logging, `logging_state` guard. |
+| 2026-11-11 | Tactrix read takes all waiting bytes at once (R36S logging lag). |
+| 2026-11-14 to 11-17 | CSV page line between graphs; Set value fixes (static-label tables, float writes, rounding, 16/32-bit byte order); map cell colours; inc/dec limits and step sizes; calibration list folders; Logger Setup External tab (USB + Tactrix AUX), AEM, log setups, key hints; Arduino direct-read status. |
+| 2026-11-18 | CSV viewer math channels shared with Logger Setup; math builder. |
+| 2026-11-19 | CSV viewer Edit menu + View values; Save calibration as (ID_revision_date_time, on-screen keyboard); Undo map edits (Ctrl+Z / FN+Select, gamepad_mouse); CSV viewer table view (Send To CSV Viewer F8, dot, trail, readout). |
+| 2026-11-20 | Formula file per ECU ID; ECU ID in CSV names; number box for warning limits and math numbers; quick views keep their own table on/off; F7 = Send To 2D/3D Graph. |
+| 2026-11-21 | Innovate ECF-1; setups load their quick views / hidden values; FastECU.sh keeps button presses off the console. |
+| 2026-11-22 | Log folder setting kept (`logfiles_directory`). |
+| 2026-11-23 | Tune Manager (car projects, switching, None, Tunes / Logs, Open in FastECU, R36S mode); ROM from the command line; console keyboard off (vtkbd); transfers follow the Tune Manager car; Definitions transfer. |
+| 2026-11-25 | PC: CSV viewer and 2D/3D as normal windows; Tune Manager Data Transfer screen (zip send / receive), transfers leave the Ports menu; Settings + Shut Down in Ports, CPU lock in every launcher, pointer speed + stick calibration live, menu music preview; volume and brightness kept. |
+| 2026-11-26 | Device report (history, Send report, report in Send zip); dyno engine; Edit > Dyno pulls in this log; Edit > Dyno view. |
+| 2026-11-27 | Dyno settings window, Ctrl+D, FN + D-pad up; palette colours like the CSV viewer; Acceleration method (wheel HP from speed), car settings, time-based smoothing; speed from gear ratios; tire width / sidewall / rim. |
+| 2026-11-28 | Quiet build (no warnings from `log_operations_ssm.cpp`); unused Open-other CSV code removed. |
