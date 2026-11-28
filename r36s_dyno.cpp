@@ -6,17 +6,17 @@
 #include <sstream>
 #include <algorithm>
 #include <cctype>
-
+ 
 namespace r36sdyno {
-
+ 
 static const double NaN = std::nan("");
-
+ 
 const char *methodName(int m)
 {
     static const char *n[] = { "Airflow", "Fuel + wideband", "Fuel / BSFC", "Acceleration" };
     return m >= 0 && m < N_METHODS ? n[m] : "?";
 }
-
+ 
 static std::string trim(const std::string &s)
 {
     size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
@@ -27,15 +27,38 @@ static std::string lower(std::string s)
     for (char &c : s) c = (char)std::tolower((unsigned char)c);
     return s;
 }
-
+ 
+double Setup::tireCalcIn() const
+{
+    if (tireWidth <= 0 || tireAspect <= 0 || tireRim <= 0) return 0;
+    return tireRim + 2.0 * tireWidth * tireAspect / 100.0 / 25.4;
+}
+ 
+double Setup::tireDiaM() const
+{
+    if (tireDiaIn > 0) return tireDiaIn * 0.0254;
+    if (tireCalcIn() > 0) return tireCalcIn() * 0.0254;
+    std::string t;                          // "215/45R17", "215/45 r17", "P215/45ZR17" ... -> "215/45R17"
+    for (char ch : tireSize) if (ch != ' ') t += ch;
+    size_t d0 = t.find_first_of("0123456789");
+    if (d0 == std::string::npos) return 0;
+    t = t.substr(d0);
+    int w = 0, a = 0; double rim = 0;
+    if (std::sscanf(t.c_str(), "%d/%d%*[A-Za-z-]%lf", &w, &a, &rim) == 3 && w > 0 && a > 0 && rim > 0)
+        return (rim * 25.4 + 2.0 * w * a / 100.0) / 1000.0;
+    if (t.find('/') != std::string::npos) return 0;
+    double inches = std::atof(t.c_str());
+    return inches > 10 && inches < 60 ? inches * 0.0254 : 0;
+}
+ 
 double Setup::factor(int m) const
 {
     if (coef[m] > 0) return coef[m];
     return m == FUEL_BSFC || m == ACCEL ? 1.0 : 1.25;
 }
-
+ 
 // ---------------------------------------------------------------- dyno_setup.txt
-
+ 
 bool Setup::load(const std::string &path)
 {
     std::ifstream f(path);
@@ -65,6 +88,15 @@ bool Setup::load(const std::string &path)
         else if (k == "frontal_area_m2") frontalM2 = d;
         else if (k == "rolling_resistance") crr = d;
         else if (k == "col_speed") colSpeed = v;
+        else if (k == "speed_source") speedSource = (int)d;
+        else if (k.compare(0, 5, "gear_") == 0 && k.size() == 6 && k[5] >= '1' && k[5] <= '6') gears[k[5] - '1'] = d;
+        else if (k == "final_drive") finalDrive = d;
+        else if (k == "tire_size") tireSize = v;
+        else if (k == "tire_width_mm") tireWidth = (int)d;
+        else if (k == "tire_sidewall_pct") tireAspect = (int)d;
+        else if (k == "tire_rim_in") tireRim = d;
+        else if (k == "tire_diameter_in") tireDiaIn = d;
+        else if (k == "gear_match_pct") gearTolPct = d;
         else if (k == "col_rpm") colRpm = v;
         else if (k == "col_throttle") colThrottle = v;
         else if (k == "col_maf") colMaf = v;
@@ -90,9 +122,21 @@ bool Setup::load(const std::string &path)
         else if (k == "road_c") roadC = d;
         else if (k == "dyno_correction") dynoCorrection = d > 0 ? d : 1;
     }
+    if (!tireSize.empty() && tireWidth <= 0 && tireDiaIn <= 0)   // older file: "215/45R17" -> 3 fields
+    {
+        std::string t;
+        for (char ch : tireSize) if (ch != ' ') t += ch;
+        size_t d0 = t.find_first_of("0123456789");
+        int w = 0, a = 0; double rim = 0;
+        if (d0 != std::string::npos && std::sscanf(t.c_str() + d0, "%d/%d%*[A-Za-z-]%lf", &w, &a, &rim) == 3)
+            { tireWidth = w; tireAspect = a; tireRim = rim; }
+        else if (d0 != std::string::npos && t.find('/') == std::string::npos)
+            tireDiaIn = std::atof(t.c_str() + d0);
+    }
+    tireSize.clear();
     return true;
 }
-
+ 
 bool Setup::save(const std::string &path) const
 {
     std::ofstream f(path);
@@ -107,7 +151,11 @@ bool Setup::save(const std::string &path) const
       << "\nmaf_scale = " << mafScale << "\nmaf_max_v = " << mafMaxV << "\nbsfc = " << bsfc
       << "\ndrivetrain_loss_pct = " << drivetrainLossPct
       << "\nweight_lb = " << weightLb << "\ncd = " << cd << "\nfrontal_area_m2 = " << frontalM2
-      << "\nrolling_resistance = " << crr
+      << "\nrolling_resistance = " << crr << "\nspeed_source = " << speedSource
+      << "\ngear_1 = " << gears[0] << "\ngear_2 = " << gears[1] << "\ngear_3 = " << gears[2]
+      << "\ngear_4 = " << gears[3] << "\ngear_5 = " << gears[4] << "\ngear_6 = " << gears[5]
+      << "\nfinal_drive = " << finalDrive << "\ntire_width_mm = " << tireWidth << "\ntire_sidewall_pct = " << tireAspect
+      << "\ntire_rim_in = " << tireRim << "\ntire_diameter_in = " << tireDiaIn << "\ngear_match_pct = " << gearTolPct
       << "\ncol_rpm = " << colRpm << "\ncol_throttle = " << colThrottle << "\ncol_maf = " << colMaf
       << "\ncol_maf_v = " << colMafV << "\ncol_idc = " << colIdc << "\ncol_pulse_width = " << colPw
       << "\ncol_wideband = " << colWideband << "\ncol_ethanol = " << colEthanol
@@ -122,7 +170,7 @@ bool Setup::save(const std::string &path) const
       << "\nroad_a = " << roadA << "\nroad_c = " << roadC << "\ndyno_correction = " << dynoCorrection << "\n";
     return (bool)f;
 }
-
+ 
 // Fill empty pickers from the log's names (RomRaider, FastECU and Arduino names)
 void Setup::guessColumns(const std::vector<std::string> &names)
 {
@@ -147,9 +195,9 @@ void Setup::guessColumns(const std::vector<std::string> &names)
     pick(colFuelPressure, { "fuel pressure" });
     pick(colSpeed, { "speed (arduino)", "vehicle speed" });
 }
-
+ 
 // ---------------------------------------------------------------- log
-
+ 
 int Log::col(const std::string &name) const
 {
     if (name.empty()) return -1;
@@ -158,7 +206,7 @@ int Log::col(const std::string &name) const
     for (size_t i = 0; i < names.size(); i++) if (lower(names[i]) == l) return (int)i;
     return -1;
 }
-
+ 
 bool Log::loadCsv(const std::string &path)
 {
     std::ifstream f(path);
@@ -187,11 +235,11 @@ bool Log::loadCsv(const std::string &path)
     }
     return true;
 }
-
+ 
 // ---------------------------------------------------------------- the math
-
+ 
 static double val(const Log &l, int row, int c) { return c < 0 ? NaN : l.rows[row][c]; }
-
+ 
 std::string hpLabel(const Setup &s, int m)
 {
     if (m == ACCEL && s.drivetrainLossPct <= 0) return "WHP (from acceleration)";
@@ -204,7 +252,7 @@ std::string hpLabel(const Setup &s, int m)
     }
     return "WHP";
 }
-
+ 
 std::vector<Pull> findPulls(const Log &log, const Setup &s0, int minRows)
 {
     Setup s = s0;
@@ -227,12 +275,12 @@ std::vector<Pull> findPulls(const Log &log, const Setup &s0, int minRows)
     const double kmh = lower(s.colSpeed).find("km") != std::string::npos ? 1.0 / 3.6 : 0.44704;   // -> m/s
     std::vector<Pull> out;
     if (cR < 0 || cT < 0) return out;
-
+ 
     // wideband column all zeros / empty (unplugged)? -> no Fuel + wideband
     bool wbOk = false;
     if (cW >= 0)
         for (size_t i = 0; i < log.rows.size() && !wbOk; i++) { double w = log.rows[i][cW]; wbOk = w == w && w > 0.5; }
-
+ 
     // 1. the row ranges
     std::vector<std::pair<int, int>> ranges;
     int start = -1;
@@ -251,7 +299,7 @@ std::vector<Pull> findPulls(const Log &log, const Setup &s0, int minRows)
             start = on ? i : -1;
         }
     }
-
+ 
     // 2. HP per row and method
     for (auto rg : ranges)
     {
@@ -304,17 +352,89 @@ std::vector<Pull> findPulls(const Log &log, const Setup &s0, int minRows)
             // window in TIME, not rows: logs run 3 to 15+ rows a second. +-1.0 s, +0.15 s per smoothing step
             const double hw = 1.0 + 0.15 * s.smoothing;
             const double mass = s.weightLb * 0.45359, rho = 1.2, g = 9.81;
+            // speed per row in m/s: logged, or from rpm in the gear it is locked in
+            const int n0 = rg.first, nn0 = rg.second - rg.first + 1;
+            std::vector<double> spd(nn0, NaN);
+            for (int i = 0; i < nn0; i++) { double v = val(log, n0 + i, cS); if (v == v) spd[i] = v * kmh; }
+            const double dia = s.tireDiaM();
+            std::vector<char> mode(nn0, 0);   // 1 = speed from rpm (locked in the gear), 0 = logged speed
+            if ((s.speedSource == 1 || s.speedSource == 2) && s.finalDrive > 0 && dia > 0)
+            {
+                // the gear: the one whose rpm speed is closest to the logged speed on most rows
+                int count[7] = { 0, 0, 0, 0, 0, 0, 0 };
+                for (int i = 0; i < nn0; i++)
+                {
+                    const double rpm = val(log, n0 + i, cR);
+                    if (!(spd[i] > 0) || !(rpm > 300)) continue;
+                    int bestG = 0; double bestE = 1e9;
+                    for (int gi = 0; gi < 6; gi++)
+                    {
+                        if (s.gears[gi] <= 0) continue;
+                        const double vg = rpm / (s.gears[gi] * s.finalDrive) / 60.0 * 3.14159265 * dia;
+                        const double e = std::fabs(spd[i] / vg - 1);
+                        if (e < bestE) { bestE = e; bestG = gi + 1; }
+                    }
+                    if (bestG) count[bestG]++;
+                }
+                int best = 0;
+                for (int gi = 1; gi <= 6; gi++) if (count[gi] > count[best]) best = gi;
+                if (best > 0)
+                {
+                    p.gear = best;
+                    // logged / rpm speed per row; its median = the speedometer's own error
+                    std::vector<double> rs(nn0, NaN), ratio;
+                    for (int i = 0; i < nn0; i++)
+                    {
+                        rs[i] = val(log, n0 + i, cR) / (s.gears[best - 1] * s.finalDrive) / 60.0 * 3.14159265 * dia;
+                        if (spd[i] > 0 && rs[i] > 0) ratio.push_back(spd[i] / rs[i]);
+                    }
+                    std::sort(ratio.begin(), ratio.end());
+                    const double med = ratio.empty() ? 1.0 : ratio[ratio.size() / 2];
+                    // rpm gives the SHAPE (smooth), the logged speed the SCALE: a wrong tire size or a
+                    // speedometer error can't make the HP jump between speed sources
+                    for (int i = 0; i < nn0; i++) rs[i] *= med;
+                    // locked from the first row where it matches and keeps matching (70% of the rest):
+                    // from there on speed = rpm in the gear (smooth); before it = slip / lag, logged speed
+                    std::vector<char> ok(nn0, 0);
+                    for (int i = 0; i < nn0; i++)
+                        ok[i] = spd[i] > 0 && rs[i] > 0 && std::fabs(spd[i] / rs[i] - 1) <= s.gearTolPct / 100.0;
+                    int start = s.speedSource == 2 ? 0 : nn0;   // 2 = clutch holds: rpm speed for the whole pull
+                    for (int i = 0; i < nn0 && start == nn0; i++)
+                    {
+                        if (!ok[i]) continue;
+                        int good = 0;
+                        for (int j = i; j < nn0; j++) good += ok[j];
+                        if (good >= 0.7 * (nn0 - i)) start = i;
+                    }
+                    int slipRows = 0;
+                    for (int i = 0; i < nn0; i++)
+                    {
+                        if (i >= start && rs[i] > 0) { spd[i] = rs[i]; mode[i] = 1; }
+                        else { raw[i].slip = true; slipRows++; }
+                    }
+                    char b[200];
+                    char off[64] = "";
+                    if (std::fabs(med - 1) > 0.03)
+                        std::snprintf(off, sizeof off, " (speed %+.0f%% vs gears / tire)", (med - 1) * 100);
+                    std::snprintf(b, sizeof b, "gear %d%s, speed from rpm%s", best, off,
+                                  slipRows ? "; not locked in part (slip / speed lag?): logged speed there, dotted" : "");
+                    p.note = b;
+                }
+                else
+                    p.note = "no gear matched speed / rpm: logged speed used";
+            }
             for (int i = rg.first; i <= rg.second; i++)
             {
                 int a = i, b = i;
                 while (a > rg.first && tsec[i] - tsec[a - 1] <= hw) a--;
                 while (b < rg.second && tsec[b + 1] - tsec[i] <= hw) b++;
                 double mt = 0, mv = 0; int nn = 0;
-                for (int j = a; j <= b; j++) { double v = val(log, j, cS); if (v == v) { mt += tsec[j]; mv += v * kmh; nn++; } }
+                const char md = mode[i - n0];
+                for (int j = a; j <= b; j++) { double v = spd[j - n0]; if (v == v && mode[j - n0] == md) { mt += tsec[j]; mv += v; nn++; } }
                 if (nn < 3) continue;
                 mt /= nn; mv /= nn;
                 double sxy = 0, sxx = 0;
-                for (int j = a; j <= b; j++) { double v = val(log, j, cS); if (v == v) { sxy += (tsec[j] - mt) * (v * kmh - mv); sxx += (tsec[j] - mt) * (tsec[j] - mt); } }
+                for (int j = a; j <= b; j++) { double v = spd[j - n0]; if (v == v && mode[j - n0] == md) { sxy += (tsec[j] - mt) * (v - mv); sxx += (tsec[j] - mt) * (tsec[j] - mt); } }
                 if (sxx <= 0) continue;
                 const double acc = sxy / sxx, v = mv + acc * (tsec[i] - mt);
                 double w = mass * acc * v + 0.5 * rho * s.cd * s.frontalM2 * v * v * v + s.crr * mass * g * v;
@@ -324,7 +444,7 @@ std::vector<Pull> findPulls(const Log &log, const Setup &s0, int minRows)
                 p.has[ACCEL] = true;
             }
         }
-        if (cW >= 0 && !wbOk) p.note = "wideband column is all zeros: Fuel / BSFC used instead";
+        if (cW >= 0 && !wbOk) p.note += std::string(p.note.empty() ? "" : "; ") + "wideband column is all zeros: Fuel / BSFC used instead";
         // 3. smooth (+/- smoothing rows), torque
         for (size_t i = 0; i < raw.size(); i++)
         {
@@ -345,5 +465,6 @@ std::vector<Pull> findPulls(const Log &log, const Setup &s0, int minRows)
     }
     return out;
 }
-
+ 
 } // namespace r36sdyno
+ 

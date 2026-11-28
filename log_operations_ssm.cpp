@@ -6167,6 +6167,7 @@ static void r36sDynoReport(QWidget *parent, const R36SCsvData &d)
 #include <QDoubleSpinBox>
 #include <QComboBox>
 #include <QCheckBox>
+#include <QLineEdit>
 #include <QLabel>
 #include <QScreen>
 #include <QGuiApplication>
@@ -6230,6 +6231,42 @@ static bool r36sDynoSettings(QWidget *parent, const R36SCsvData &d)
     QDoubleSpinBox *cdB = dbl(s.cd, 0.1, 1.5, 3, 0.01);            form->addRow("Drag coefficient Cd", cdB);
     QDoubleSpinBox *area = dbl(s.frontalM2, 0.5, 5, 2, 0.05);      form->addRow("Frontal area (m^2)", area);
     QDoubleSpinBox *crrB = dbl(s.crr, 0, 0.05, 4, 0.001);          form->addRow("Rolling resistance", crrB); 
+        QComboBox *spdSrc = new QComboBox;
+    spdSrc->addItem("Logged speed");
+    spdSrc->addItem("Gear ratios where they match (manual)");
+    spdSrc->addItem("Gear ratios, whole pull (clutch holds)");
+    spdSrc->setCurrentIndex(qBound(0, s.speedSource, 2));
+    form->addRow("Speed source", spdSrc);
+    QDoubleSpinBox *gearB[6];
+    for (int g = 0; g < 6; g++)
+    {
+        gearB[g] = dbl(s.gears[g], 0, 9, 3, 0.001);
+        form->addRow(QString("Gear %1 ratio (0 = none)").arg(g + 1), gearB[g]);
+    }
+    QDoubleSpinBox *fdB = dbl(s.finalDrive, 0, 9, 3, 0.001);       form->addRow("Final drive", fdB);
+    QSpinBox *tW = new QSpinBox;
+    tW->setRange(0, 400);
+    tW->setValue(s.tireWidth);
+    form->addRow("Tire width (mm, e.g. 215)", tW);
+    QSpinBox *tA = new QSpinBox;
+    tA->setRange(0, 100);
+    tA->setValue(s.tireAspect);
+    form->addRow("Tire sidewall (%, e.g. 45)", tA);
+    QDoubleSpinBox *tR = dbl(s.tireRim, 0, 30, 1, 1);              form->addRow("Rim size (in, e.g. 17)", tR);
+    QLabel *tCalc = new QLabel;
+    form->addRow("Calculated diameter", tCalc);
+    QDoubleSpinBox *tD = dbl(s.tireDiaIn, 0, 50, 2, 0.1);          form->addRow("Diameter override (in, 0 = calculated)", tD);
+    auto showTire = [tW, tA, tR, tCalc]() {
+        const double in = tW->value() > 0 && tA->value() > 0 && tR->value() > 0
+                              ? tR->value() + 2.0 * tW->value() * tA->value() / 100.0 / 25.4 : 0.0;
+        tCalc->setText(in > 0 ? QString("%1 in  (%2 mm)").arg(in, 0, 'f', 2).arg(in * 25.4, 0, 'f', 0)
+                              : QString("-"));
+    };
+    showTire();
+    QObject::connect(tW, QOverload<int>::of(&QSpinBox::valueChanged), tCalc, showTire);
+    QObject::connect(tA, QOverload<int>::of(&QSpinBox::valueChanged), tCalc, showTire);
+    QObject::connect(tR, QOverload<double>::of(&QDoubleSpinBox::valueChanged), tCalc, showTire);
+    QDoubleSpinBox *tolB = dbl(s.gearTolPct, 1, 20, 1, 0.5);       form->addRow("Gear match tolerance (%)", tolB);
     head("Log columns");
     QComboBox *cRpm = colBox(s.colRpm);            form->addRow("RPM", cRpm);
     QComboBox *cThr = colBox(s.colThrottle);       form->addRow("Throttle / pedal", cThr);
@@ -6311,6 +6348,15 @@ static bool r36sDynoSettings(QWidget *parent, const R36SCsvData &d)
     s.cd = cdB->value();
     s.frontalM2 = area->value();
     s.crr = crrB->value();
+    s.speedSource = spdSrc->currentIndex();
+    for (int g = 0; g < 6; g++)
+    s.gears[g] = gearB[g]->value();
+    s.finalDrive = fdB->value();
+    s.tireWidth = tW->value();
+    s.tireAspect = tA->value();
+    s.tireRim = tR->value();
+    s.tireDiaIn = tD->value();
+    s.gearTolPct = tolB->value();
     s.colThrottle = colText(cThr);
     s.colMaf = colText(cMaf);
     s.colMafV = colText(cMafV);
@@ -6481,6 +6527,8 @@ protected:
                     Qt::PenStyle st = m == m0 ? Qt::SolidLine : Qt::DashLine;
                     if (m == r36sdyno::AIRFLOW && (a.mafAtMax || b.mafAtMax))
                         st = Qt::DotLine;
+                        if (m == r36sdyno::ACCEL && (a.slip || b.slip))
+                        st = Qt::DotLine;   // not locked in the gear: logged speed there
                     p.setPen(QPen(col, m == m0 ? 3 : 1, st));
                     p.drawLine(QPointF(X(a.rpm), Y(va)), QPointF(X(b.rpm), Y(vb)));
                 }
