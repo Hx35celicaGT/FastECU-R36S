@@ -8871,7 +8871,7 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
     // from FastECU only raises one window above the other.
     // PC (bigger screen): the CSV viewer and 2D / 3D are each a normal window (title bar, minimize,
     // maximize, close) that can be dragged anywhere, e.g. next to FastECU or onto a second monitor.
-    // Close only hides it; Tab brings it back. Where they were is kept in FastECU-Files/pc_windows.txt.
+    // Close only hides it; Tab brings it back. Where they were is kept in pc_windows.txt next to the program.
     // Logging and CSV keep running either way.
     #include <QApplication>
     #include <QPointer>
@@ -9061,13 +9061,19 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
         return r36sDeskOverlay;
     }
     
-    // ---- PC: where the CSV viewer / 2D / 3D windows were (FastECU-Files/pc_windows.txt) ----
+    // ---- PC: where the CSV viewer / 2D / 3D windows were (pc_windows.txt next to the program) ----
+    #include <QCoreApplication>
+    // R36S: PC only - kept next to the FastECU program (build-pc/), not in a car's folder / zip
+    static QString r36sPcWindowsFile()
+    {
+        return QDir(QCoreApplication::applicationDirPath()).filePath("pc_windows.txt");
+    }
     static const char *R36S_DESK_KEYS[R36S_DESKTOP_COUNT] = { "", "csv", "graph" };
     
     static QMap<QString, QByteArray> r36sDeskPlacesRead()
     {
         QMap<QString, QByteArray> out;
-        QFile f(R36S_FILES_DIR + "pc_windows.txt");
+        QFile f(r36sPcWindowsFile());
         if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
             return out;
         while (!f.atEnd())

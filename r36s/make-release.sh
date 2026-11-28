@@ -13,7 +13,15 @@
 # Settings (environment variables):
 #   CHROOT   chroot folder            (default: ~/r36s-chroot)
 #   APP      FastECU folder in chroot (default: /root/FastECU)
+#   TM       Tune Manager program in the chroot  (default: /root/tunemanager/build/tunemanager)
+#   VORYN    Voryn program in the chroot         (default: /root/FlexCtl/flexctl)
+#   VORYN_SRC  Voryn source folder on the PC, packed into the zip (default: ~/FlexCtl-pc)
 #   PLUGINS  Qt plugin folders to include, relative to /usr/lib/qt/plugins
+#
+# The zip holds the Ports-menu launchers (FastECU, Tune Manager, Voryn, Settings, Shut Down) and
+# FastECU-R36S/ with the programs, libraries, transfer / settings / report scripts and wait screens.
+# v2 2026-11-28: Tune Manager, Voryn, vtkbd, fastecu-transfer.sh, Settings / Shut Down, report;
+#                the old one-button transfer scripts are gone (transfers live in Tune Manager).
 #
 # Needs on the PC: sudo, zip, git. Needs in the chroot: pacman, ldd.
 
@@ -21,6 +29,9 @@ set -euo pipefail
 
 CHROOT="${CHROOT:-$HOME/r36s-chroot}"
 APP="${APP:-/root/FastECU}"
+TM="${TM:-/root/tunemanager/build/tunemanager}"
+VORYN="${VORYN:-/root/FlexCtl/flexctl}"
+VORYN_SRC="${VORYN_SRC:-$HOME/FlexCtl-pc}"
 PLUGINS="${PLUGINS:-platforms imageformats egldeviceintegrations generic platforminputcontexts}"
 QT_PLUGIN_DIR=/usr/lib/qt/plugins
 
@@ -33,6 +44,8 @@ in_chroot() { sudo chroot "$CHROOT" "$@"; }
 # ---------- checks ----------
 command -v zip >/dev/null || die "zip is not installed on the PC"
 [ -x "$CHROOT$APP/FastECU" ] || die "no built program at $CHROOT$APP/FastECU (build it first)"
+[ -x "$CHROOT$TM" ] || die "no Tune Manager at $CHROOT$TM (build it in the chroot first, see TuneManager-Part4 steps)"
+[ -x "$CHROOT$VORYN" ] || echo "WARNING: no Voryn at $CHROOT$VORYN - the zip will have no Voryn"
 in_chroot /bin/true 2>/dev/null || die "cannot enter the chroot at $CHROOT (is qemu-user-static / binfmt set up?)"
 
 if [ -n "$(git status --porcelain --untracked-files=no)" ] && [ "${ALLOW_DIRTY:-0}" != 1 ]; then
@@ -62,6 +75,21 @@ in_chroot g++ -O2 -std=c++17 -o "$GAMEPAD" /tmp/fastecu-gamepad_mouse.cpp \
     || die "gamepad_mouse did not compile in the chroot"
 cp "$CHROOT$GAMEPAD" "$PKG/app/gamepad_mouse"
 ELF_FILES+=("$GAMEPAD")
+
+# Console keyboard switch (no button-press text between screens), built the same way
+VTKBD=/tmp/fastecu-vtkbd
+sudo cp "$REPO/r36s/vtkbd/vtkbd.c" "$CHROOT/tmp/fastecu-vtkbd.c"
+in_chroot gcc -O2 -o "$VTKBD" /tmp/fastecu-vtkbd.c || die "vtkbd did not compile in the chroot"
+cp "$CHROOT$VTKBD" "$PKG/app/vtkbd"
+ELF_FILES+=("$VTKBD")
+
+# Tune Manager (needed: car projects, Data Transfer, Settings) and Voryn (optional)
+cp "$CHROOT$TM" "$PKG/app/tunemanager"
+ELF_FILES+=("$TM")
+if [ -x "$CHROOT$VORYN" ]; then
+    cp "$CHROOT$VORYN" "$PKG/app/flexctl"
+    ELF_FILES+=("$VORYN")
+fi
 
 for dir in $PLUGINS; do
     src="$CHROOT$QT_PLUGIN_DIR/$dir"
@@ -144,8 +172,24 @@ echo "  licenses for $(wc -l < "$OUT/.packages") packages"
 cp "$REPO/LICENSE" "$PKG/LICENSE.txt"
 cp "$REPO/CHANGES-R36S.md" "$PKG/CHANGES-R36S.md"
 cp "$REPO/r36s/README.txt" "$PKG/README.txt"
-cp "$REPO/r36s/FastECU.sh" "$OUT/FastECU.sh"
-cp "$REPO/r36s/FastECU-Data-Transfer-OFF.sh" "$OUT/"
+# Ports-menu launchers (next to FastECU-R36S/)
+LAUNCHERS="FastECU.sh TuneManager.sh Settings.sh ShutDown.sh"
+[ -x "$CHROOT$VORYN" ] && LAUNCHERS="$LAUNCHERS Voryn.sh"
+for s in $LAUNCHERS; do
+    sed 's/\r$//' "$REPO/r36s/$s" > "$OUT/$s"
+    chmod +x "$OUT/$s"
+done
+# Helper scripts the launchers look for in FastECU-R36S/
+for s in fastecu-transfer.sh r36s-settings.sh r36s-report.sh add-menu-entries.sh remove-old-transfer-entries.sh; do
+    sed 's/\r$//' "$REPO/r36s/$s" > "$PKG/$s"
+done
+# Wait screens (FastECU-R36S/wait/*.fb, test sound) when the repo has them
+[ -d "$REPO/r36s/wait" ] && cp -r "$REPO/r36s/wait" "$PKG/wait"
+# Voryn's source next to its program (it is not in this repo)
+if [ -x "$CHROOT$VORYN" ] && [ -d "$VORYN_SRC" ]; then
+    tar czf "$PKG/Voryn-source.tar.gz" -C "$(dirname "$VORYN_SRC")" \
+        --exclude='*.o' --exclude='moc_*' --exclude='build*' --exclude='.git' "$(basename "$VORYN_SRC")"
+fi
 cp "$REPO/r36s/fastecu.cfg.template" "$PKG/app/fastecu.cfg.template"
 # FastECU keeps its settings in a folder named after its version
 FASTECU_VERSION=$(sed -n 's/.*software_version = "\([^"]*\)".*/\1/p' "$REPO/file_actions.h" | head -1)
@@ -165,13 +209,15 @@ fi
 
 echo "$VERSION" > "$PKG/VERSION.txt"
 rm -f "$OUT/.owned-files" "$OUT/.packages"
-sudo rm -f "$CHROOT$GAMEPAD" "$CHROOT/tmp/fastecu-gamepad_mouse.cpp"
+sudo rm -f "$CHROOT$GAMEPAD" "$CHROOT/tmp/fastecu-gamepad_mouse.cpp" "$CHROOT$VTKBD" "$CHROOT/tmp/fastecu-vtkbd.c"
 
 # ---------- zip ----------
-(cd "$OUT" && zip -qr9 "$DIST/$NAME.zip" FastECU.sh FastECU-Data-Transfer-OFF.sh FastECU-R36S)
+(cd "$OUT" && zip -qr9 "$DIST/$NAME.zip" $LAUNCHERS FastECU-R36S)
 (cd "$DIST" && sha256sum "$NAME.zip" > "$NAME.zip.sha256")
 
 echo
 echo "Done: dist/$NAME.zip ($(du -h "$DIST/$NAME.zip" | cut -f1))"
 echo "      dist/$NAME.zip.sha256"
 echo "Upload both to a GitHub release."
+echo "On a unit: unzip into the ports folder, then once: sh FastECU-R36S/add-menu-entries.sh"
+echo "(a unit that had the old transfer entries: also sh FastECU-R36S/remove-old-transfer-entries.sh)"
