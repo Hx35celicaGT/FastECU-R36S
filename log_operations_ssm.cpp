@@ -6644,6 +6644,8 @@ public:
         top = new QLabel(this);
         top->setTextFormat(Qt::RichText);
         top->setContentsMargins(6, 3, 6, 3);
+        top->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);   // a long top line is cut off at the edge, never widens the window (R36S: the 2D/3D page shares that width)
+        top->setMinimumWidth(1);
         layout->addWidget(top);
         split = new QSplitter(Qt::Horizontal, this);
         split->setHandleWidth(10);              // wide enough to grab with the stick cursor
