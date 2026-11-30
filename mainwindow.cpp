@@ -1797,6 +1797,8 @@ void MainWindow::save_calibration_file()
 }
 
     QString r36sSaveCalibrationName(QWidget *parent, const QString &dir, const QString &romId, const QString &currentName);   // R36S (log_operations_ssm.cpp)
+    void r36sRomChangeLog(QWidget *parent, const FileActions::EcuCalDefStructure *def, const QString &oldPath,
+                          const QByteArray &oldRom, const QByteArray &beforeChecksum, const QString &newPath);   // R36S (log_operations_ssm.cpp)
 
 void MainWindow::save_calibration_file_as()
 {
@@ -1809,8 +1811,12 @@ void MainWindow::save_calibration_file_as()
 
     emit LOG_D("Save as: Check selected ROM number", true, true);
     int rom_number = ui->calibrationFilesTreeWidget->indexOfTopLevelItem(selectedItem);
-
+ 
     QByteArray fullRomDataTmp = ecuCalDef[rom_number]->FullRomData;
+    // R36S: the file this ROM came from (opened, or last saved as), read now for the change log
+    const QString r36sOldPath = ecuCalDef[rom_number]->FullFileName;
+    QByteArray r36sOldRom;
+    { QFile r36sOld(r36sOldPath); if (r36sOld.open(QIODevice::ReadOnly)) r36sOldRom = r36sOld.readAll(); }
 
     //update_protocol_info(rom_number);
 /*
@@ -1859,6 +1865,7 @@ void MainWindow::save_calibration_file_as()
              filename.append(QString(".bin"));
 
         fileActions->save_subaru_rom_file(ecuCalDef[rom_number], filename);
+        r36sRomChangeLog(this, ecuCalDef[rom_number], r36sOldPath, r36sOldRom, fullRomDataTmp, filename);   // R36S: <name>_changes.txt + car notes
         ui->calibrationFilesTreeWidget->selectedItems().at(0)->setText(0, ecuCalDef[rom_number]->FileName);
         emit LOG_D("ecuCalDef->FileName: " + ecuCalDef[rom_number]->FileName, true, true);
         emit LOG_D("ecuCalDef->FullFileName: " + ecuCalDef[rom_number]->FullFileName, true, true);

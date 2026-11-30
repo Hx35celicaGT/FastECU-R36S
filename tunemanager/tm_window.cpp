@@ -872,6 +872,22 @@ void TmWindow::addRevisionHeadings()
 {
     if (notesCar.isEmpty())
         return;
+    // R36S: FastECU's Save calibration as writes its own entry into about.txt. Read the file again
+    // first (unless the note is being typed in here), so it isn't saved over with the older copy.
+    if (!notesEdit->document()->isModified())
+    {
+        QFile f(core->carDir(notesCar) + "/about.txt");
+        if (f.open(QFile::ReadOnly | QFile::Text))
+        {
+            const QString disk = QString::fromUtf8(f.readAll());
+            if (disk != notesEdit->toPlainText())
+            {
+                QSignalBlocker b(notesEdit);
+                notesEdit->setPlainText(disk);
+                notesEdit->document()->setModified(false);
+            }
+        }
+    }
     const QString text = notesEdit->toPlainText();
     QFileInfoList roms = QDir(core->carDir(notesCar) + "/roms")
             .entryInfoList(QStringList() << "*.bin" << "*.BIN" << "*.hex" << "*.HEX", QDir::Files, QDir::Time | QDir::Reversed);

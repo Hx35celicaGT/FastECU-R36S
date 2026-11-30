@@ -252,7 +252,8 @@ static int r36sFormulaMerge(const QStringList &maths, const QString &id = QStrin
 // The ECU ID in a log's name, fastecu_<ID>_2026-11-20_14h07m00s.csv ("" for older logs without it)
 static QString r36sCsvLogId(const QString &path)
 {
-    static const QRegularExpression re("^fastecu_([A-Za-z0-9]+)_\\d{4}-\\d{2}-\\d{2}_");
+    // R36S: a saved dyno pull, fastecu_Dyno_Pull<N>_<ID>_<log date>.csv, has the ID of its log
+    static const QRegularExpression re("^fastecu_(?:Dyno_Pull\\d+_)?([A-Za-z0-9]+)_\\d{4}-\\d{2}-\\d{2}_");
     QRegularExpressionMatch m = re.match(QFileInfo(path).fileName());
     return m.hasMatch() ? m.captured(1).toUpper() : QString();
 }
@@ -2919,6 +2920,26 @@ static void r36sSaveExternal(const R36SExternal &e)
 }
 // ===== end R36S External tab helpers =====
 
+// R36S: Logger Setup > Math > Formula... uses the CSV viewer's math builder (r36sMathEdit, further down)
+#include <QShortcut>
+static bool r36sMathEdit(QWidget *parent, QString &line, const QStringList &names, const QStringList &taken,
+                         const std::function<QString(const QString &, bool &)> &test);
+ 
+// R36S: the [names] in a formula that are not in use (case ignored), as "[name]"
+static QStringList r36sMathMissing(const QString &formula, const QStringList &use)
+{
+    QStringList missing;
+    static const QRegularExpression nameRe("\\[([^\\]]*)\\]");
+    QRegularExpressionMatchIterator it = nameRe.globalMatch(formula);
+    while (it.hasNext())
+    {
+        QString n = it.next().captured(1).trimmed();
+        if (!use.contains(n, Qt::CaseInsensitive))
+            missing << "[" + n + "]";
+    }
+    return missing;
+}
+ 
 // Window to pick the 6 boxes (with warning limits), extra CSV values, switches and simple
 // math channels. tab: 0 Display, 1 Log, 2 Switches, 3 Math.
 // Returns true when OK was pressed (log_setup.txt saved and applied).
@@ -3047,21 +3068,23 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
                                   "both values are logged with it.");
     mathNote->setWordWrap(true);
     mathLayout->addWidget(mathNote);
-    if (!formulas.isEmpty())
-    {
-        mathLayout->addWidget(new QLabel("Formulas (edit in CSV viewer > Math channels, or log_setups/" + r36sFormulaId(ecuid) + "_Formula.txt):"));
-        QListWidget *fl = new QListWidget;
-        fl->setSelectionMode(QAbstractItemView::NoSelection);
-        fl->setFocusPolicy(Qt::NoFocus);
-        for (const R36SMathChannel &m : formulas)
-            fl->addItem(m.name + " = " + m.formula + (m.valid ? QString() : QString("   (not found - shows --)")));
-        mathLayout->addWidget(fl, 1);
-    }
-    else
-        mathLayout->addStretch(1);
-
-    // Names of all math channels as they stand in the window right now
-    auto mathNames = [mathA, mathOp, mathB, formulas]() {
+    // R36S: formulas (any number of values, numbers, brackets). Formula... = the CSV viewer's math builder
+    QHBoxLayout *formulaHead = new QHBoxLayout;
+    QLabel *formulaTitle = new QLabel("Formulas (log_setups/" + r36sFormulaId(ecuid) + "_Formula.txt):");
+    formulaTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);   // a long ECU ID never widens the window
+    formulaHead->addWidget(formulaTitle, 1);
+    QPushButton *formulaNew = new QPushButton("Formula...");
+    formulaNew->setAutoDefault(false);
+    formulaHead->addWidget(formulaNew);
+    mathLayout->addLayout(formulaHead);
+    QListWidget *fl = new QListWidget;
+    mathLayout->addWidget(fl, 1);
+    QLabel *formulaKeys = new QLabel("On a formula: Y (Enter) = Edit, X (right-click / Delete) = Delete. Saved with OK.");
+    formulaKeys->setWordWrap(true);
+    mathLayout->addWidget(formulaKeys);
+ 
+    // Names of the Math rows, and of all math channels, as they stand in the window right now
+    auto mathRowNames = [mathA, mathOp, mathB]() {
         QStringList out;
         for (int r = 0; r < mathA.length(); r++)
             if (mathA.at(r)->currentIndex() > 0 && mathB.at(r)->currentIndex() > 0)
@@ -3069,10 +3092,75 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
                 QString n = r36sMathAutoName(mathA.at(r)->currentText(), MATH_OPS[mathOp.at(r)->currentIndex()], mathB.at(r)->currentText());
                 if (!out.contains(n)) out << n;
             }
+        return out;
+    };
+    auto mathNames = [mathRowNames, &formulas]() {   // R36S: &formulas - Formula... changes the list
+        QStringList out = mathRowNames();
         for (const R36SMathChannel &m : formulas)
             if (!out.contains(m.name)) out << m.name;
         return out;
     };
+ 
+    // R36S: what formula i may use: ECU / Arduino values, the Math rows and the formulas above it
+    // (the logger works them out in that order). taken = names it can't have.
+    auto formulaUsable = [&](int i, QStringList &taken) {
+        QStringList use = names + mathRowNames();
+        taken = use;
+        for (int k = 0; k < formulas.length(); k++)
+        {
+            if (k < i) use << formulas.at(k).name;
+            if (k != i) taken << formulas.at(k).name;
+        }
+        return use;
+    };
+    // R36S: test line in the builder: live values while Logging, else a check of the signs and brackets
+    auto formulaTester = [lv, protocol](const QStringList &use) {
+        return [lv, protocol, use](const QString &f, bool &ok) -> QString {
+            ok = false;
+            QStringList missing = r36sMathMissing(f, use);
+            if (!missing.isEmpty())
+                return "Not found: " + missing.join(", ") + ". Pick it from Value (a formula can use the Math rows and the formulas above it).";
+            bool live = false;
+            std::function<double(const QString &, bool &)> liveValue = [lv, protocol](const QString &n, bool &g) {
+                int j = r36sFindValue(lv, protocol, n);
+                g = j >= 0 && j < lv->log_value.length();
+                return g ? lv->log_value.at(j).toDouble(&g) : 0.0;   // "--" = no reading
+            };
+            double v = r36sEvalMath(f, liveValue, live);
+            if (live)
+            {
+                ok = true;
+                return "Now (live): " + QString::number(v, 'g', 6);
+            }
+            bool good = false;   // not logging: every value a different made-up number, so (A - B) is not 0
+            std::function<double(const QString &, bool &)> madeUp = [use](const QString &n, bool &g) {
+                g = true;
+                int k = 0;
+                while (k < use.size() && use.at(k).compare(n.trimmed(), Qt::CaseInsensitive) != 0) k++;
+                return 2.0 + k;
+            };
+            r36sEvalMath(f, madeUp, good);
+            if (!good)
+                return "Can't work this out: check the brackets and signs.";
+            ok = true;
+            return "Looks right. The live result shows here while Logging.";
+        };
+    };
+    auto fillFormulas = [&](int select) {
+        fl->clear();
+        for (int i = 0; i < formulas.length(); i++)
+        {
+            const R36SMathChannel &m = formulas.at(i);
+            QStringList taken;
+            bool found = r36sMathMissing(m.formula, formulaUsable(i, taken)).isEmpty();
+            fl->addItem(m.name + " = " + m.formula + (m.unit.isEmpty() ? QString() : "   [" + m.unit + "]") +
+                        (found ? QString() : QString("   (not found - shows --)")));
+        }
+        if (formulas.isEmpty())
+            fl->addItem("(no formulas yet: press Formula...)");
+        fl->setCurrentRow(qBound(0, select, fl->count() - 1));
+    };
+    fillFormulas(0);
 
     // ---- Display: one dropdown per box, plus its warning (off / < / >, limit) ----
     QWidget *displayTab = new QWidget;
@@ -3314,7 +3402,54 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
     for (int r = 0; r < R36S_MATH_ROWS; r++)
         for (QComboBox *cb : { mathA.at(r), mathOp.at(r), mathB.at(r) })
             QObject::connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [refreshMath](int) { refreshMath(); });
-
+ 
+    // R36S: Formula... = new formula; Y (Enter) on one = edit; X / Delete = delete. Kept in this
+    // window until OK (then saved to the Formula file with the rest), Cancel drops the changes.
+    auto formulaEdit = [&](int i) {   // i == formulas.length(): a new formula
+        QStringList taken;
+        QStringList use = formulaUsable(i, taken);
+        QString line;
+        if (i < formulas.length())
+        {
+            const R36SMathChannel &m = formulas.at(i);
+            line = m.name + " | " + m.formula + (m.unit.isEmpty() ? QString() : " | " + m.unit);
+        }
+        if (!r36sMathEdit(&dlg, line, use, taken, formulaTester(use)))
+            return;
+        R36SMathChannel m = r36sMathParse(line);
+        if (i < formulas.length()) formulas[i] = m;
+        else formulas << m;
+        fillFormulas(i);
+        refreshMath();
+    };
+    auto formulaDelete = [&](int i) {
+        if (i < 0 || i >= formulas.length())
+            return;
+        QMessageBox q(QMessageBox::Question, "Delete formula",
+                      "Delete " + formulas.at(i).name + "?\n\nY (Enter) = Yes    B (Esc) = No",
+                      QMessageBox::Yes | QMessageBox::No, &dlg);
+        q.setDefaultButton(QMessageBox::Yes);
+        if (q.exec() != QMessageBox::Yes)
+            return;
+        formulas.removeAt(i);
+        fillFormulas(i);
+        refreshMath();
+    };
+    auto formulaEditCurrent = [&]() {
+        formulaEdit(formulas.isEmpty() ? 0 : fl->currentRow());
+    };
+    QObject::connect(formulaNew, &QPushButton::clicked, &dlg, [&]() { formulaEdit(formulas.length()); });
+    for (int k : { int(Qt::Key_Return), int(Qt::Key_Enter) })
+    {
+        QShortcut *enter = new QShortcut(QKeySequence(k), fl, nullptr, nullptr, Qt::WidgetShortcut);
+        QObject::connect(enter, &QShortcut::activated, &dlg, formulaEditCurrent);
+    }
+    QObject::connect(fl, &QListWidget::itemDoubleClicked, &dlg, formulaEditCurrent);
+    fl->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(fl, &QListWidget::customContextMenuRequested, &dlg, [&]() { formulaDelete(fl->currentRow()); });
+    QShortcut *formulaDel = new QShortcut(QKeySequence::Delete, fl, nullptr, nullptr, Qt::WidgetShortcut);
+    QObject::connect(formulaDel, &QShortcut::activated, &dlg, [&]() { formulaDelete(fl->currentRow()); });
+ 
     tabs->setCurrentIndex(qBound(0, tab, 4));
 
     QLabel *note = new QLabel("Highlighted rows are logged. Light rows are shown in a box and always logged. "
@@ -4680,16 +4815,24 @@ static QStringList r36sCsvLogList()
     dirs << R36S_FILES_DIR + "datalogs";
     if (!r36sCsvLive.path.isEmpty())
         dirs << QFileInfo(r36sCsvLive.path).absolutePath();
-    QMap<QString, QString> byName;
+    // R36S: sorted by the date in the name, not the whole name, so logs with and without an ECU ID
+    // mix right, and a saved dyno pull (its log's date) comes just after its log, never first
+    static const QRegularExpression dateRe("(\\d{4}-\\d{2}-\\d{2}_\\d{2}h\\d{2}m\\d{2}s)");
+    QMap<QString, QString> byDate;   // date + (1 = log, 0 = dyno pull) + name -> path
+    QStringList seen;
     for (const QString &dir : dirs)
     {
         QDir d(dir);
         for (const QString &f : d.entryList(QStringList() << "fastecu_*.csv", QDir::Files))
-            if (!byName.contains(f))
-                byName.insert(f, d.filePath(f));
+            if (!seen.contains(f))
+            {
+                seen << f;
+                QString key = dateRe.match(f).captured(1) + (f.startsWith("fastecu_Dyno_Pull") ? "0" : "1") + f;
+                byDate.insert(key, d.filePath(f));
+            }
     }
     QStringList out;
-    for (auto it = byName.constEnd(); it != byName.constBegin();)
+    for (auto it = byDate.constEnd(); it != byDate.constBegin();)
     {
         --it;
         out << it.value();
@@ -5057,6 +5200,606 @@ QString r36sSaveCalibrationName(QWidget *parent, const QString &dir, const QStri
     }
 }
 // ===== end R36S Save calibration as =====
+ 
+// ===== R36S: ROM change log (Save calibration as) =====
+// After Save calibration as, the new ROM (V2) is compared with the file it came from (V1: the ROM
+// as opened, or as last saved), table by table with the definition. Comparing the two files (not
+// tracking edits) also catches pasted tables, interpolation and undo. Only READS the ROM data.
+//   <new ROM name>_changes.txt next to the new ROM, and a line in the car's notes (about.txt).
+#include <QSaveFile>
+#include <algorithm>
+ 
+static int r36sRomStorageSize(const QString &t)
+{
+    if (t == "uint16" || t == "int16") return 2;
+    if (t == "uint24" || t == "int24") return 3;
+    if (t == "uint32" || t == "int32" || t == "float") return 4;
+    return 1;
+}
+ 
+// Decimals from a definition format ("0.00", "#0.0", "%0.2f"); -1 = not given
+static int r36sRomDecimals(const QString &format)
+{
+    QString f = format.trimmed();
+    static const QRegularExpression pf("%[0-9]*\\.([0-9]+)f");
+    QRegularExpressionMatch m = pf.match(f);
+    if (m.hasMatch())
+        return m.captured(1).toInt();
+    int dot = f.indexOf('.');
+    if (dot < 0)
+        return f.isEmpty() ? -1 : 0;
+    int n = 0;
+    for (int i = dot + 1; i < f.size() && (f.at(i) == '0' || f.at(i) == '#'); i++)
+        n++;
+    return n;
+}
+ 
+static QString r36sRomNum(double v, int dec, bool sign = false)
+{
+    QString s = dec >= 0 ? QString::number(v, 'f', dec) : QString::number(v, 'g', 6);
+    if (sign && v >= 0 && !s.startsWith('-'))
+        s.prepend('+');
+    if (sign && s.startsWith("-") && s.toDouble() == 0)   // "-0.0"
+        s = "+" + s.mid(1);
+    return s;
+}
+ 
+// How one table, axis or value is stored, and how its bytes become a number
+struct R36SRomScale
+{
+    quint32 addr = 0;
+    int ss = 1, startPos = 1, interval = 1, count = 0;
+    QString type, endian, expr, units;
+    int dec = -1;
+    bool ok = false;
+    quint32 cellAddr(int j, int romSize, bool wrx02) const
+    {
+        quint32 a = addr + quint32(j * ss * interval + (startPos - 1) * ss);
+        if (wrx02 && quint32(romSize) < a)
+            a -= 0x8000;                       // same as FastECU's reader
+        return a;
+    }
+};
+ 
+static R36SRomScale r36sRomScale(const QString &addr, const QString &type, const QString &endian, const QString &startPos,
+                                 const QString &interval, const QString &expr, const QString &units, const QString &format, int count)
+{
+    R36SRomScale s;
+    bool ok = false;
+    s.addr = addr.trimmed().toUInt(&ok, 16);
+    s.ok = ok && count > 0;
+    s.type = type.trimmed();
+    s.ss = r36sRomStorageSize(s.type);
+    s.endian = endian.trimmed();
+    int sp = startPos.trimmed().toInt(&ok, 16);
+    s.startPos = ok && sp > 0 ? sp : 1;
+    int iv = interval.trimmed().toInt(&ok, 16);
+    s.interval = ok && iv > 0 ? iv : 1;
+    s.expr = expr.trimmed();
+    s.expr.replace("x", "[x]");               // FastECU expressions use x for the stored number
+    s.units = units.trimmed();
+    s.dec = r36sRomDecimals(format);
+    s.count = count;
+    return s;
+}
+ 
+// Value j of a scale in one ROM; false when it is past the end of the ROM
+static bool r36sRomValue(const QByteArray &rom, const R36SRomScale &s, int j, bool wrx02, double &out)
+{
+    quint32 a = s.cellAddr(j, rom.size(), wrx02);
+    if (quint64(a) + s.ss > quint64(rom.size()))
+        return false;
+    quint32 raw = 0;
+    const bool little = s.endian == "little" && s.type != "float";   // FastECU reads floats big-endian
+    for (int k = 0; k < s.ss; k++)
+        raw = (raw << 8) | quint8(rom.at(int(a) + (little ? s.ss - 1 - k : k)));
+    double x;
+    if (s.type == "float")
+    {
+        float f;
+        std::memcpy(&f, &raw, 4);
+        x = f;
+    }
+    else if (s.type.startsWith("int"))
+    {
+        int bits = s.ss * 8;
+        qint64 v = raw;
+        if (bits < 64 && (raw >> (bits - 1)) & 1)
+            v -= (qint64(1) << bits);
+        x = double(v);
+    }
+    else
+        x = double(raw);
+    out = x;
+    if (!s.expr.isEmpty())
+    {
+        std::function<double(const QString &, bool &)> lookup = [x](const QString &, bool &good) { good = true; return x; };
+        bool ok = false;
+        double v = r36sEvalMath(s.expr, lookup, ok);
+        if (ok)
+            out = v;
+    }
+    return true;
+}
+ 
+// Did any byte of value j change?
+static bool r36sRomCellChanged(const QByteArray &v1, const QByteArray &v2, const R36SRomScale &s, int j, bool wrx02,
+                               QVector<char> *known)
+{
+    quint32 a = s.cellAddr(j, v2.size(), wrx02);
+    bool changed = false;
+    for (int k = 0; k < s.ss; k++)
+    {
+        quint32 p = a + quint32(k);
+        if (p >= quint32(v2.size()) || p >= quint32(v1.size()))
+            break;
+        if (known)
+            (*known)[int(p)] = 1;
+        if (v1.at(int(p)) != v2.at(int(p)))
+            changed = true;
+    }
+    return changed;
+}
+ 
+// The change log text. checksum = bytes the checksum correction wrote (left out).
+// tables / tableNames = how many tables changed and their names (for the notes line).
+static QString r36sRomChangeText(const FileActions::EcuCalDefStructure *def, const QByteArray &v1, const QByteArray &v2,
+                                 const QVector<char> &checksum, const QString &oldName, const QString &newName,
+                                 int &tables, QStringList &tableNames, int &outsideBytes)
+{
+    tables = 0;
+    outsideBytes = 0;
+    tableNames.clear();
+    QStringList head, ones, more, full;
+    head << "FastECU change log";
+    head << "New:   " + newName;
+    head << "From:  " + oldName + "   (the file the ROM was opened from, or last saved as)";
+    if (!def->DefinitionFileName.trimmed().isEmpty())
+        head << "Definition: " + QFileInfo(def->DefinitionFileName).fileName();
+    head << "Saved: " + QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm");
+    head << "";
+    if (v1.size() != v2.size())
+    {
+        head << QString("Can't compare: the files are not the same size (%1 and %2 bytes).").arg(v1.size()).arg(v2.size());
+        tables = -1;                           // not compared
+        return head.join("\n") + "\n";
+    }
+    const bool wrx02 = def->RomInfo.value(FileActions::FlashMethod) == "wrx02";
+    QVector<char> known(v2.size(), 0);
+    const int n = def->NameList.size();
+    int nameW = 0;
+    for (int i = 0; i < n; i++)
+        nameW = qMax(nameW, def->NameList.at(i).trimmed().size());
+    nameW = qMin(nameW, 40);
+ 
+    for (int i = 0; i < n; i++)
+    {
+        const QString name = def->NameList.at(i).trimmed();
+        const QString type = def->TypeList.value(i).trimmed();
+        const int xs = qMax(1, def->XSizeList.value(i).trimmed().toInt());
+        const int ys = qMax(1, def->YSizeList.value(i).trimmed().toInt());
+        const bool blob = def->StorageTypeList.value(i).trimmed() == "bloblist";
+        R36SRomScale data = r36sRomScale(def->AddressList.value(i), def->StorageTypeList.value(i), def->EndianList.value(i),
+                                         def->StartPosList.value(i), def->IntervalList.value(i), def->FromByteList.value(i),
+                                         def->UnitsList.value(i), def->FormatList.value(i), xs * ys);
+        if (!data.ok || name.isEmpty())
+            continue;
+ 
+        // Selectable / bloblist / anything not a number table: compare the bytes, show the choice
+        if (blob || (type != "1D" && type != "2D" && type != "3D"))
+        {
+            int bytes = blob ? def->SelectionsValueList.value(i).split(",").value(0).trimmed().size() / 2 : data.ss * xs * ys;
+            bytes = qMax(1, bytes);
+            bool changed = false;
+            QString o, nw;
+            for (int k = 0; k < bytes; k++)
+            {
+                quint32 p = data.addr + quint32(k);
+                if (p >= quint32(v2.size()))
+                    break;
+                known[int(p)] = 1;
+                if (v1.at(int(p)) != v2.at(int(p)))
+                    changed = true;
+                o += QString("%1").arg(quint8(v1.at(int(p))), 2, 16, QLatin1Char('0'));
+                nw += QString("%1").arg(quint8(v2.at(int(p))), 2, 16, QLatin1Char('0'));
+            }
+            if (!changed)
+                continue;
+            QStringList sn = def->SelectionsNameList.value(i).split(","), sv = def->SelectionsValueList.value(i).split(",");
+            auto choice = [&](const QString &hex) -> QString {
+                for (int k = 0; k < sv.size(); k++)
+                    if (sv.at(k).trimmed().compare(hex, Qt::CaseInsensitive) == 0 && !sn.value(k).trimmed().isEmpty())
+                        return sn.value(k).trimmed() + " (" + hex + ")";
+                return "0x" + hex;
+            };
+            ones << (name + ":").leftJustified(nameW + 2) + choice(o) + " -> " + choice(nw);
+            full << "" << "[" + name + "]" << "type = selectable" << "before = " + choice(o) << "after = " + choice(nw);
+            tables++;
+            tableNames << name;
+            continue;
+        }
+ 
+        // Axes (2D: the X scale; 3D: X and Y). Static axes can't change: only their labels are used.
+        auto axis = [&](bool isX, int count, QStringList &labels, QStringList &oldLabels, QString &units, QString &change) {
+            labels.clear();
+            oldLabels.clear();
+            change.clear();
+            const QString st = (isX ? def->XScaleTypeList.value(i) : def->YScaleTypeList.value(i)).trimmed();
+            units = (isX ? def->XScaleUnitsList.value(i) : def->YScaleUnitsList.value(i)).trimmed();
+            if (count <= 1)
+                return;
+            if (st.startsWith("Static"))
+            {
+                labels = def->XScaleStaticDataList.value(i).split(",");
+                for (QString &l : labels) l = l.trimmed();
+                oldLabels = labels;
+                return;
+            }
+            R36SRomScale ax = isX ? r36sRomScale(def->XScaleAddressList.value(i), def->XScaleStorageTypeList.value(i), def->XScaleEndianList.value(i),
+                                                 def->XScaleStartPosList.value(i), def->XScaleIntervalList.value(i), def->XScaleFromByteList.value(i),
+                                                 units, def->XScaleFormatList.value(i), count)
+                                  : r36sRomScale(def->YScaleAddressList.value(i), def->YScaleStorageTypeList.value(i), def->YScaleEndianList.value(i),
+                                                 def->YScaleStartPosList.value(i), def->YScaleIntervalList.value(i), def->YScaleFromByteList.value(i),
+                                                 units, def->YScaleFormatList.value(i), count);
+            if (!ax.ok)
+                return;
+            QStringList pts;
+            int nChanged = 0;
+            for (int j = 0; j < count; j++)
+            {
+                double a = 0, b = 0;
+                bool ga = r36sRomValue(v1, ax, j, wrx02, a), gb = r36sRomValue(v2, ax, j, wrx02, b);
+                labels << (gb ? r36sRomNum(b, ax.dec) : QString("?"));
+                oldLabels << (ga ? r36sRomNum(a, ax.dec) : QString("?"));
+                if (r36sRomCellChanged(v1, v2, ax, j, wrx02, &known) && ga && gb)
+                {
+                    nChanged++;
+                    if (pts.size() < 8)
+                        pts << QString("point %1: %2 -> %3").arg(j + 1).arg(r36sRomNum(a, ax.dec), r36sRomNum(b, ax.dec));
+                }
+            }
+            if (nChanged > 0)
+                change = QString("  %1 axis%2 changed: %3 of %4 points (%5%6). Cells below are compared by position.")
+                             .arg(isX ? "X" : "Y").arg(units.isEmpty() ? QString() : " (" + units + ")")
+                             .arg(nChanged).arg(count).arg(pts.join(", ")).arg(nChanged > pts.size() ? ", ..." : "");
+        };
+        QStringList xl, yl, xlOld, ylOld;
+        QString xu, yu, xChange, yChange;
+        axis(true, xs, xl, xlOld, xu, xChange);
+        axis(false, ys, yl, ylOld, yu, yChange);
+        for (int k = xl.size(); k < xs; k++) xl << QString("#%1").arg(k + 1);   // no axis in the definition: by position
+        for (int k = yl.size(); k < ys; k++) yl << QString("#%1").arg(k + 1);
+        for (int k = xlOld.size(); k < xs; k++) xlOld << xl.value(k);
+        for (int k = ylOld.size(); k < ys; k++) ylOld << yl.value(k);
+ 
+        // Cells
+        QVector<char> ch(xs * ys, 0);
+        QVector<double> o(xs * ys, 0), nw(xs * ys, 0);
+        int nCh = 0;
+        double dLo = 0, dHi = 0, dSum = 0;
+        for (int j = 0; j < xs * ys; j++)
+        {
+            double a = 0, b = 0;
+            const bool ga = r36sRomValue(v1, data, j, wrx02, a), gb = r36sRomValue(v2, data, j, wrx02, b);
+            o[j] = a;                          // every cell: the full tables at the end of the file
+            nw[j] = b;
+            if (!r36sRomCellChanged(v1, v2, data, j, wrx02, &known) || !ga || !gb)
+                continue;
+            ch[j] = 1;
+            double d = b - a;
+            dLo = nCh ? qMin(dLo, d) : d;
+            dHi = nCh ? qMax(dHi, d) : d;
+            dSum += d;
+            nCh++;
+        }
+        if (nCh == 0 && xChange.isEmpty() && yChange.isEmpty())
+            continue;
+        tables++;
+        tableNames << name;
+        const QString u = data.units.isEmpty() ? QString() : " " + data.units;
+ 
+        // Full table, before and after, comma separated (for the PC Calibrator / a spreadsheet later)
+        {
+            full << "" << "[" + name + "]";
+            full << "type = " + QString(xs * ys == 1 ? "1D" : (ys == 1 || xs == 1 ? "2D" : "3D"));
+            if (xs * ys > 1)
+                full << QString("size = %1 x %2   (columns x rows)").arg(xs).arg(ys);
+            full << "units = " + data.units;
+            if (xs > 1) full << "x axis = " + xu;
+            if (ys > 1) full << "y axis = " + yu;
+            auto table = [&](const QStringList &xlab, const QStringList &ylab, const QVector<double> &v) -> QStringList {
+                QStringList rowsOut;
+                if (xs * ys == 1)
+                {
+                    rowsOut << r36sRomNum(v[0], data.dec);
+                    return rowsOut;
+                }
+                if (ys == 1 || xs == 1)            // 2D: axis row, then the values
+                {
+                    const QStringList &lab = ys == 1 ? xlab : ylab;
+                    QStringList a, b;
+                    a << (ys == 1 ? xu : yu);
+                    b << data.units;
+                    for (int j = 0; j < xs * ys; j++) { a << lab.value(j); b << r36sRomNum(v[j], data.dec); }
+                    rowsOut << a.join(",") << b.join(",");
+                    return rowsOut;
+                }
+                QStringList hdr;                   // 3D: x axis across, y axis down
+                hdr << yu + " \\ " + xu;
+                for (int x = 0; x < xs; x++) hdr << xlab.value(x);
+                rowsOut << hdr.join(",");
+                for (int y = 0; y < ys; y++)
+                {
+                    QStringList r;
+                    r << ylab.value(y);
+                    for (int x = 0; x < xs; x++) r << r36sRomNum(v[y * xs + x], data.dec);
+                    rowsOut << r.join(",");
+                }
+                return rowsOut;
+            };
+            if (xs * ys == 1)
+            {
+                full << "before = " + table(xlOld, ylOld, o).value(0);
+                full << "after = " + table(xl, yl, nw).value(0);
+            }
+            else
+            {
+                full << "before:" << table(xlOld, ylOld, o);
+                full << "after:" << table(xl, yl, nw);
+            }
+        }
+ 
+        if (xs * ys == 1)                      // 1D: one line
+        {
+            ones << (name + ":").leftJustified(nameW + 2) + r36sRomNum(o[0], data.dec) + " -> " + r36sRomNum(nw[0], data.dec) + u;
+            continue;
+        }
+        const bool is2D = ys == 1 || xs == 1;
+        more << "";
+        if (nCh == 0)
+            more << name + ": only the axis changed";
+        else
+            {
+            const QString lo = r36sRomNum(dLo, data.dec, true), hi = r36sRomNum(dHi, data.dec, true);
+            if (lo == hi)                      // every changed cell moved the same: "all +11.95"
+                more << QString("%1: %2 of %3 %4 changed (all %5%6)").arg(name).arg(nCh).arg(xs * ys)
+                            .arg(is2D ? "points" : "cells").arg(lo, u);
+            else
+                more << QString("%1: %2 of %3 %4 changed (%5 to %6%7, average %8)").arg(name).arg(nCh).arg(xs * ys)
+                            .arg(is2D ? "points" : "cells")
+                            .arg(lo, hi, u, r36sRomNum(dSum / nCh, data.dec < 0 ? -1 : data.dec + 1, true));
+        }
+        if (!xChange.isEmpty()) more << xChange;
+        if (!yChange.isEmpty()) more << yChange;
+        if (nCh == 0)
+            continue;
+        const bool most = nCh * 2 > xs * ys;   // most of it changed (e.g. a new map): the summary is enough
+ 
+        if (is2D)
+        {
+            const QStringList &lab = ys == 1 ? xl : yl;
+            const QString &lu = ys == 1 ? xu : yu;
+            if (most)
+                continue;
+            for (int j = 0; j < xs * ys; j++)
+                if (ch[j])
+                    more << "  " + lab.value(j, QString("#%1").arg(j + 1)) + (lu.isEmpty() ? QString() : " " + lu) + ": " +
+                            r36sRomNum(o[j], data.dec) + " -> " + r36sRomNum(nw[j], data.dec) + u;
+            continue;
+        }
+ 
+        // 3D: where, then the change grid of only the rows / columns that changed
+        QList<int> rows, cols;
+        for (int y = 0; y < ys; y++)
+            for (int x = 0; x < xs; x++)
+                if (ch[y * xs + x])
+                {
+                    if (!rows.contains(y)) rows << y;
+                    if (!cols.contains(x)) cols << x;
+                }
+        std::sort(rows.begin(), rows.end());
+        std::sort(cols.begin(), cols.end());
+        auto range = [](const QStringList &lab, const QList<int> &idx, const QString &unit) -> QString {
+            QString a = lab.value(idx.first(), "?"), b = lab.value(idx.last(), "?");
+            return (a == b ? a : a + "-" + b) + (unit.isEmpty() ? QString() : " " + unit);
+        };
+        more << "  where: " + range(yl, rows, yu) + ", " + range(xl, cols, xu);
+        if (most)
+            continue;
+        if (cols.size() > 16 || rows.size() > 24)
+        {
+            more << "  (the changed part is too big to print here)";
+            continue;
+        }
+        more << QString("  change (new minus old)%1:").arg(yu.isEmpty() && xu.isEmpty() ? QString()
+                                                          : "  rows " + (yu.isEmpty() ? QString("-") : yu) + ", columns " + (xu.isEmpty() ? QString("-") : xu));
+        int w = 5, rw = 4;
+        for (int c : cols) w = qMax(w, xl.value(c, "?").size());
+        for (int r : rows) rw = qMax(rw, yl.value(r, "?").size());
+        for (int r : rows)
+            for (int c : cols)
+                if (ch[r * xs + c])
+                    w = qMax(w, r36sRomNum(nw[r * xs + c] - o[r * xs + c], data.dec, true).size());
+        QString line = "  " + QString(rw, ' ');
+        for (int c : cols) line += " " + xl.value(c, "?").rightJustified(w + 1);
+        more << line;
+        for (int r : rows)
+        {
+            line = "  " + yl.value(r, "?").leftJustified(rw);
+            for (int c : cols)
+            {
+                int j = r * xs + c;
+                line += " " + (ch[j] ? r36sRomNum(nw[j] - o[j], data.dec, true) : QString(".")).rightJustified(w + 1);
+            }
+            more << line;
+        }
+    }
+ 
+    // Bytes changed outside every table of the definition (not the checksums)
+    QStringList ranges;
+    for (int p = 0; p < v2.size(); p++)
+    {
+        if (v1.at(p) == v2.at(p) || known.at(p) || checksum.value(p))
+            continue;
+        int q = p;
+        while (q + 1 < v2.size() && v1.at(q + 1) != v2.at(q + 1) && !known.at(q + 1) && !checksum.value(q + 1))
+            q++;
+        outsideBytes += q - p + 1;
+        if (ranges.size() < 10)
+            ranges << ("0x" + QString::number(p, 16).toUpper() + (p == q ? QString() : "-0x" + QString::number(q, 16).toUpper()));
+        p = q;
+    }
+ 
+    QStringList out = head;
+    if (tables == 0 && outsideBytes == 0)
+        out << "No changes in the tables of the definition.";
+    else
+        out << QString("%1 table%2 changed%3").arg(tables).arg(tables == 1 ? "" : "s")
+                   .arg(tableNames.isEmpty() ? QString() : ": " + tableNames.join(", "));
+    if (!ones.isEmpty())
+    {
+        out << "" << "-- Single values --";
+        out << ones;
+    }
+    if (!more.isEmpty())
+    {
+        out << "" << "-- Tables (\".\" = unchanged) --";
+        out << more;
+    }
+    if (outsideBytes > 0)
+        out << "" << QString("WARNING: %1 byte%2 changed outside known tables (%3%4). A table missing from the definition, or a patch?")
+                        .arg(outsideBytes).arg(outsideBytes == 1 ? "" : "s").arg(ranges.join(", ")).arg(ranges.size() >= 10 ? ", ..." : "");
+    if (!full.isEmpty())
+    {
+        out << "" << "" << "== Full tables, before and after (comma separated; 3D: x axis across, y axis down) ==";
+        out << full;
+    }
+    return out.join("\n") + "\n";
+}
+ 
+// Called by MainWindow::save_calibration_file_as() after the new file is written.
+// oldPath / oldRom = the file it came from (read before saving); beforeChecksum = the ROM data
+// before the checksum correction; def->FullRomData = what was written.
+void r36sRomChangeLog(QWidget *parent, const FileActions::EcuCalDefStructure *def, const QString &oldPath,
+                      const QByteArray &oldRom, const QByteArray &beforeChecksum, const QString &newPath)
+{
+    if (!def || oldRom.isEmpty() || QFileInfo(newPath).size() != def->FullRomData.size())
+        return;                                // nothing to compare with, or the save didn't happen
+    const QFileInfo nf(newPath), of(oldPath);
+    if (nf.absoluteFilePath() == of.absoluteFilePath())
+        return;                                // saved over the file it came from
+    const QByteArray &v2 = def->FullRomData;
+    QVector<char> checksum(v2.size(), 0);
+    for (int p = 0; p < v2.size() && p < beforeChecksum.size(); p++)
+        if (v2.at(p) != beforeChecksum.at(p))
+            checksum[p] = 1;
+ 
+    int tables = 0, outside = 0;
+    QStringList names;
+    const QString text = r36sRomChangeText(def, oldRom, v2, checksum, of.fileName(), nf.fileName(), tables, names, outside);
+    const QString logName = nf.completeBaseName() + "_changes.txt";
+    QSaveFile f(nf.absolutePath() + "/" + logName);
+    bool wrote = f.open(QIODevice::WriteOnly | QIODevice::Text);
+    if (wrote)
+    {
+        f.write(text.toUtf8());
+        wrote = f.commit();
+    }
+ 
+    // The car's notes (Tune Manager's about.txt), kept short: the same heading Tune Manager makes, the
+    // names of the tables that changed, the details file, and "Note: " to type the why in later
+    static const QRegularExpression vre("_V(\\d+)_");
+    QString vNew = vre.match(nf.fileName()).captured(1), vOld = vre.match(of.fileName()).captured(1);
+    const QString since = vOld.isEmpty() ? of.fileName() : "V" + vOld;
+    QStringList noteLines;
+    QString summary;
+    if (tables < 0)
+    {
+        summary = "not compared with " + of.fileName() + " (not the same size)";
+        noteLines << summary;
+    }
+    else if (tables == 0 && outside == 0)
+    {
+        summary = "no table changes since " + since;
+        noteLines << summary;
+    }
+    else
+    {
+        summary = QString("%1 table%2 changed since %3").arg(tables).arg(tables == 1 ? "" : "s").arg(since);
+        // every name on its own line, under the first one; a long name is cut with "..." so it never
+        // wraps in Tune Manager's small notes box (the full names are in the details file)
+        for (int k = 0; k < names.size(); k++)
+        {
+            QString nm = names.at(k);
+            if (nm.size() > 38)
+                nm = nm.left(35) + "...";
+            noteLines << (k == 0 ? QString("Changed: ") : QString(9, ' ')) + nm;
+        }
+        if (outside > 0)
+        {
+            noteLines << QString("WARNING: %1 bytes changed outside known tables").arg(outside);
+            summary += QString(", %1 bytes outside known tables").arg(outside);
+        }
+    }
+    noteLines << "see " + logName << "Note: " << "";   // blank line before the older entries
+    bool noted = false;
+    // The car this ROM belongs to: <car>/roms/<rom>.bin, with <car>/car.ini (Tune Manager's car folder);
+    // else the active car FastECU was started with (FASTECU_FILES)
+    QDir carDir = nf.absoluteDir();
+    if (carDir.dirName() == "roms")
+        carDir.cdUp();
+    if (!carDir.exists("car.ini"))
+        carDir = QDir(R36S_FILES_DIR);
+    if (carDir.exists("car.ini"))
+    {
+        const QString notesPath = carDir.filePath("about.txt");
+        QString notes;
+        QFile in(notesPath);
+        if (in.open(QIODevice::ReadOnly | QIODevice::Text))
+            notes = QString::fromUtf8(in.readAll());
+        else
+            notes = "== " + carDir.dirName() + " ==\n\n== BUILD ==\nTurbo:\nInjectors:\nFuel:\nMAF:\nMods:\n\n== CHANGE LOG ==\n";
+        in.close();
+        QStringList lines = notes.split('\n');
+        int at = -1;
+        for (int k = 0; k < lines.size(); k++)
+            if (lines.at(k).contains(nf.fileName()))
+                at = k;                        // Tune Manager already made its heading
+        if (at < 0)
+        {
+            int log = -1;
+            for (int k = 0; k < lines.size(); k++)
+                if (lines.at(k).trimmed().startsWith("== CHANGE LOG"))
+                    log = k;
+            if (log < 0)
+            {
+                while (!lines.isEmpty() && lines.last().trimmed().isEmpty())
+                    lines.removeLast();
+                lines << "" << "== CHANGE LOG ==";
+                log = lines.size() - 1;
+            }
+            // like Tune Manager's heading, without the date (it is in the name): fits the small notes box
+            lines.insert(log + 1, "-- " + (vNew.isEmpty() ? QString() : "V" + vNew + "  ") + nf.fileName() + " --");
+            at = log + 1;
+        }
+        for (int k = 0; k < noteLines.size(); k++)   // indented under the heading (the blank line stays blank)
+            lines.insert(at + 1 + k, noteLines.at(k).isEmpty() ? QString() : "   " + noteLines.at(k));
+        QSaveFile out(notesPath);
+        if (out.open(QIODevice::WriteOnly | QIODevice::Text))
+        {
+            out.write(lines.join("\n").toUtf8());
+            noted = out.commit();
+        }
+    }
+ 
+    QString msg = "Saved " + nf.fileName() + "\n\n" + summary + "\ndetails: " + logName;
+    if (!wrote)
+        msg += "\n\nCould not write " + logName;
+    else if (noted)
+        msg += "\n\nIn the car's notes too: type the why after \"Note:\" (Tune Manager > Notes).";
+    QMessageBox::information(parent, "Save calibration as", msg + "\n\nY (Enter) = OK");
+}
+// ===== end R36S ROM change log =====
 
 // Edit one math line (Name | formula | unit). names = values it can use.
 // test(formula, ok) = the result line shown under the formula. taken = names it can't have.
@@ -6365,6 +7108,9 @@ public:
         for (int c = 0; c < (int)log.names.size() && c < d.cols.size(); c++)
             for (int r = 0; r < n && r < d.cols.at(c).size(); r++)
                 log.rows[r][c] = d.cols.at(c).at(r);
+        srcPath = d.path;                      // R36S: for Save pull
+        srcCols = d.baseCols;
+        srcDec = d.dec;
         const QString path = R36S_FILES_DIR + "dyno_setup.txt";
         const bool had = s.load(path.toStdString());
         s.guessColumns(log.names);
@@ -6548,6 +7294,8 @@ protected:
         case Qt::Key_Left:  cursor--; break;
         case Qt::Key_S:     wantSettings = true; accept(); return;
         case Qt::Key_F4:    reject(); return;                 // R36S: FN + L1 again = close (on / off)
+        case Qt::Key_Return:
+        case Qt::Key_Enter: savePull(); break;           // R36S: Y = Save pull
         default: QDialog::keyPressEvent(e); return;      // Esc (B) closes
         }
         if (!pulls.empty())
@@ -6579,6 +7327,97 @@ private:
     int cur = 0, cursor = 0;
     double lo = 0, hi = 1;
     QRect dyno, par;
+    QString srcPath;                           // R36S: Save pull - the log, its file columns, their decimals
+    int srcCols = 0;
+    QVector<int> srcDec;
+ 
+    // R36S: Y (Enter) = Save pull. The pull on screen as its own CSV in datalogs/: every column of
+    // the log plus HP and ft-lb of the main method, with about 2 s of log before and after (HP and
+    // ft-lb 0 there). fastecu_Dyno_Pull<N>_<ECU ID>_<log date/time>.csv: it sorts with its log, the
+    // CSV viewer and Dyno view open it like any log, and it goes in the Tune Manager zip.
+    void savePull()
+    {
+        if (pulls.empty())
+            return;
+        const r36sdyno::Pull &pl = pulls[cur];
+        const int m0 = mainMethod(pl);
+        const int n = (int)log.rows.size();
+        int pad = 20;                          // rows each side; from the time column when it has one
+        if ((int)log.time.size() == n && pl.lastRow > pl.firstRow)
+        {
+            double dt = (log.time[pl.lastRow] - log.time[pl.firstRow]) / (pl.lastRow - pl.firstRow);
+            if (dt > 5)
+                dt /= 1000.0;                  // time in ms
+            if (dt > 0)
+                pad = qBound(5, int(2.0 / dt + 0.5), 200);
+        }
+        const int r0 = qMax(0, pl.firstRow - pad), r1 = qMin(n - 1, pl.lastRow + pad);
+ 
+        static const QRegularExpression dateRe("(\\d{4}-\\d{2}-\\d{2}_\\d{2}h\\d{2}m\\d{2}s)");
+        QString stamp = dateRe.match(QFileInfo(srcPath).fileName()).captured(1);
+        if (stamp.isEmpty())
+            stamp = QFileInfo(srcPath).lastModified().toString("yyyy-MM-dd_hh'h'mm'm'ss's'");
+        QString id = r36sFormulaId(r36sCsvLogId(srcPath));   // an older log without one: the logger's / last ID
+        if (id == "NoID")
+            id.clear();                        // none known: no ID in the name either (falls back like its log)
+        QDir dir(R36S_FILES_DIR + "datalogs");
+        dir.mkpath(".");
+        const QString name = QString("fastecu_Dyno_Pull%1_%2%3.csv").arg(cur + 1).arg(id.isEmpty() ? QString() : id + "_", stamp);
+        const QString path = dir.filePath(name);
+        if (QFile::exists(path))
+        {
+            QMessageBox q(QMessageBox::Question, "Save pull", name + " is already there.\nReplace it?\n\nY (Enter) = Yes    B (Esc) = No",
+                          QMessageBox::Yes | QMessageBox::No, this);
+            q.setDefaultButton(QMessageBox::Yes);
+            if (q.exec() != QMessageBox::Yes)
+                return;
+        }
+ 
+        // the log's own columns (not math worked out by the viewer, not the HP / ft-lb of an earlier save)
+        QList<int> cols;
+        for (int c = 0; c < srcCols && c < (int)log.names.size(); c++)
+        {
+            const QString cn = QString::fromStdString(log.names[c]);
+            if (!cn.startsWith("Dyno HP (") && !cn.startsWith("Dyno ft-lb ("))
+                cols << c;
+        }
+        const QString method = r36sdyno::methodName(m0);
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+        {
+            QMessageBox::warning(this, "Save pull", "Could not write " + path);
+            return;
+        }
+        QTextStream os(&f);
+        os << "Time";
+        for (int c : cols)
+            os << "," << QString::fromStdString(log.names[c]);
+        os << ",Dyno HP (" << method << "),Dyno ft-lb (" << method << ")\n";
+        auto num = [](double v, int dec) { return v == v ? QString::number(v, 'f', dec) : QString(); };   // NaN = empty
+        for (int r = r0; r <= r1; r++)
+        {
+            os << (r < (int)log.time.size() ? QString::number(log.time[r], 'g', 15) : QString::number(r));
+            for (int c : cols)
+                os << "," << num(log.rows[r][c], srcDec.value(c, 3));
+            if (r >= pl.firstRow && r <= pl.lastRow && r - pl.firstRow < (int)pl.pts.size())
+            {
+                const r36sdyno::Point &pt = pl.pts[r - pl.firstRow];
+                os << "," << num(pt.hp[m0], 1) << "," << num(pt.tq[m0], 1);
+            }
+            else
+                os << ",0,0";                  // before / after the pull
+            os << "\n";
+        }
+        os.flush();
+        f.close();
+        if (f.error() != QFileDevice::NoError)
+        {
+            QMessageBox::warning(this, "Save pull", "Could not write all of " + path);
+            return;
+        }
+        QMessageBox::information(this, "Save pull", "Saved " + name + "\nin datalogs (" + QString::number(r1 - r0 + 1) +
+                                 " rows).\n\nOpen it from the CSV viewer's log list (Select).");
+    }
  
     double X(double rpm) const { return dyno.left() + (rpm - lo) / qMax(1.0, hi - lo) * dyno.width(); }
  
@@ -9421,7 +10260,7 @@ static QString r36sControlsHtml()
             { "Ctrl+H or V",    "FN + X",              "View values: pick which values are in the list (hidden ones stay in the log). Also Edit > View values" },
             { "F3, Q or Ctrl+J","FN + R1",             "Next quick view (saved graph layouts: Edit > Quick views...); after the last one, the display values" },
             { "T or Ctrl+I",    "FN + B",              "Table view (a map sent with F8): off / table + graph 1 / whole table. Also Edit > Table view" },
-            { "F4 or Ctrl+D",   "FN + L1",             "Dyno view on / off (HP / ft-lb of each full-throttle pull). In it: Left / Right = RPM line, Up / Down = pull, S (FN + A) = Dyno settings, FN + L1 or B = close" },
+            { "F4 or Ctrl+D",   "FN + L1",             "Dyno view on / off (HP / ft-lb of each full-throttle pull). In it: Left / Right = RPM line, Up / Down = pull, Enter (Y) = Save pull (its own CSV in datalogs, with HP / ft-lb columns), S (FN + A) = Dyno settings, FN + L1 or B = close" },
             { "Esc",            "B",                   "Close the setup / log list" },
         } },
         { "Desktop 3: 2D / 3D graph", {
@@ -9430,6 +10269,12 @@ static QString r36sControlsHtml()
             { "Drag",           "A + left stick",      "Turn the 3D view" },
             { "+ / -",          "R2 / L2",             "Zoom in / out around the crosshair" },
             { "Enter",          "Y",                   "Starting view, no zoom" },
+        } },
+        { "Logger Setup > Math (formulas)", {
+            { "Formula... button", "Select on Formula...", "New formula: the same builder as the CSV viewer (Value, signs, Add number, presets, test line)" },
+            { "Enter or double-click", "Y on a formula", "Edit that formula" },
+            { "Delete or right-click", "X on a formula",  "Delete that formula" },
+            { "OK",             "Y on OK",             "Save (to log_setups/<ECU ID>_Formula.txt). Cancel (B) drops the changes" },
         } },
         { "On-screen keyboard (Keyboard... buttons: names, ECU ID, revision)", {
             { "Arrows",         "D-pad",               "Move between keys" },
