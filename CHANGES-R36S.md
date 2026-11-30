@@ -69,3 +69,4 @@ The full history is in the git log (`git log d7198f1..`). In short:
 | 2026-11-26 | Device report (history, Send report, report in Send zip); dyno engine; Edit > Dyno pulls in this log; Edit > Dyno view. |
 | 2026-11-27 | Dyno settings window, Ctrl+D, FN + D-pad up; palette colours like the CSV viewer; Acceleration method (wheel HP from speed), car settings, time-based smoothing; speed from gear ratios; tire width / sidewall / rim. |
 | 2026-11-28 | Quiet build (no warnings from `log_operations_ssm.cpp`); unused Open-other CSV code removed. |
+| 2026-11-29 | 2D/3D no longer off centre on the R36S (long CSV viewer top line widened the desktops window); CSV viewer FN+R1 = next quick view, FN+L1 = Dyno view on / off; calibration list Y opens and closes maps; Help > Controls up to date. |

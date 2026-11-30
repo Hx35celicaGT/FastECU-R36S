@@ -6547,6 +6547,7 @@ protected:
         case Qt::Key_Right: cursor++; break;
         case Qt::Key_Left:  cursor--; break;
         case Qt::Key_S:     wantSettings = true; accept(); return;
+        case Qt::Key_F4:    reject(); return;                 // R36S: FN + L1 again = close (on / off)
         default: QDialog::keyPressEvent(e); return;      // Esc (B) closes
         }
         if (!pulls.empty())
@@ -6835,7 +6836,7 @@ protected:
             updateAll();
             return;
         }
-                if (key == Qt::Key_F6)                    // R36S: FN + D-pad up = Dyno view
+                if (key == Qt::Key_F6 || key == Qt::Key_F4)   // R36S: FN + L1 (or FN + D-pad up) = Dyno view
         {
             showDynoView();
             return;
@@ -6855,7 +6856,7 @@ protected:
         else if (enter)                           openPicker();
         else if (key == Qt::Key_Space)            openLogList();
         else if (key == Qt::Key_S || key == Qt::Key_M) openMath();   // R36S: FN+A = S
-        else if (key == Qt::Key_Q || (key == Qt::Key_J && (e->modifiers() & Qt::ControlModifier)))
+        else if (key == Qt::Key_F3 || key == Qt::Key_Q || (key == Qt::Key_J && (e->modifiers() & Qt::ControlModifier)))   // R36S: FN + R1 (or FN + Y)
             nextQuickView();         
         else if (key == Qt::Key_T || (key == Qt::Key_I && (e->modifiers() & Qt::ControlModifier)))
             cycleTable();          
@@ -8969,7 +8970,7 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
         edit->addSeparator();
         QAction *tableView = edit->addAction("Table view on / off   (FN+B)");
         QAction *tableViews = edit->addAction("Table views...");
-                        QAction *dynoView = edit->addAction("Dyno view...   (Ctrl+D)");
+                        QAction *dynoView = edit->addAction("Dyno view...   (FN+L1, Ctrl+D)");
         dynoView->setShortcut(QKeySequence("Ctrl+D"));
         dynoView->setShortcutContext(Qt::WindowShortcut);
         QAction *dynoSettings = edit->addAction("Dyno settings...");
@@ -8988,7 +8989,7 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
         });        
         edit->addSeparator();
         QAction *quickViews = edit->addAction("Quick views...");
-        QAction *nextView = edit->addAction("Next quick view   (FN+Y)");
+        QAction *nextView = edit->addAction("Next quick view   (FN+R1)");
         QObject::connect(quickViews, &QAction::triggered, quickViews, []() {
             if (r36sCsvViewer)
                 r36sCsvViewer->showQuickViews();
@@ -9374,6 +9375,7 @@ static QString r36sControlsHtml()
             { "Tab / Shift+Tab","R1 / L1",             "Next / previous desktop: FastECU, CSV viewer, 2D / 3D graph. In a dialog: next / previous field" },
             { "-",              "Select + Start (hold)","Quit FastECU" },
             { "-",              "Power (tap)",         "Screen off / on" },
+            { "Tab",            "-",                   "PC: the CSV viewer and 2D / 3D graph are their own windows; closing one only hides it, Tab brings it back. Their size is remembered" },
         } },
         { "Main page: logging and connection", {
             { "Space",          "Start",               "Logging on / off (the 6 boxes)" },
@@ -9386,8 +9388,8 @@ static QString r36sControlsHtml()
             { "Up / Down",      "D-pad up / down",     "Move" },
             { "Right",          "D-pad right",         "Open a category and go to its first map" },
             { "Left",           "D-pad left",          "Back to the category and close it" },
-            { "Enter",          "Y",                   "Open the map, or bring it to the front" },
-            { "Click its tick", "A",                   "Open / close the map (tick / untick)" },
+            { "Enter",          "Y",                   "Open the map; Y again closes it (tick / untick)" },
+            { "Click its tick", "A",                   "Same as Y" },
         } },
         { "Main page: map tables (tap the table first)", {
             { "Arrows",         "D-pad",               "Move between cells" },
@@ -9396,18 +9398,16 @@ static QString r36sControlsHtml()
             { "S",              "FN + A",              "Set value  ( =  +  -  x  / )" },
             { "Ctrl+H",         "FN + X",              "Interpolate horizontal" },
             { "Ctrl+J",         "FN + Y",              "Interpolate vertical" },
-            { "Ctrl+J or Q",    "FN + Y",              "Next quick view (saved graph layouts: Edit > Quick views...); after the last one, the display values" },
             { "Ctrl+I",         "FN + B",              "Interpolate both ways" },
             { "Ctrl+C / Ctrl+V","-",                   "Copy / paste the selected cells" },
-            { "Ctrl+Z",         "FN + Select",         "Undo the last map edit, again for the one before (Edit > Undo map edit)" },            
-            { "Ctrl+Z",         "FN + Select",         "Undo the last map edit, again for the one before (Edit > Undo map edit)" },            
+            { "Ctrl+Z",         "FN + Select",         "Undo the last map edit, again for the one before (Edit > Undo map edit)" },
             { "F6",             "FN + D-pad up",       "Send this map to the 2D / 3D graph" },
             { "F7",             "FN + D-pad left",     "Send this map to the 2D / 3D graph (X axis to 2D: the map's menu)" },
-{ "F8",             "FN + D-pad right",    "Send this map to the CSV viewer's table view (Y axis to 2D: the map's menu)" },            
+            { "F8",             "FN + D-pad right",    "Send this map to the CSV viewer's table view (Y axis to 2D: the map's menu)" },
             { "F9",             "FN + D-pad down",     "Copy Table (whole table with its headers)" },
             { "Click the map's top-left icon", "A on that icon", "Window menu: Copy / Paste Table, Send To graph" },
         } },
-         { "Desktop 2: CSV viewer (logs)", {
+        { "Desktop 2: CSV viewer (logs)", {
             { "Up / Down",      "D-pad up / down",     "Move through the value list" },
             { "Enter",          "Y",                   "Graph setup (graph, side, colour) for the highlighted value" },
             { "Click a value",  "A on a value",        "Highlight it and open its graph setup" },
@@ -9419,7 +9419,9 @@ static QString r36sControlsHtml()
             { "Space",          "Select",              "Log list (also File > Open log)" },
             { "S or M, or right-click", "FN + A, or X", "Math channels: add / edit / test (same list as Logger Setup > Math). Also Edit > Math channels" },
             { "Ctrl+H or V",    "FN + X",              "View values: pick which values are in the list (hidden ones stay in the log). Also Edit > View values" },
-            { "Ctrl+D",         "FN + D-pad up",           "Dyno view (HP / ft-lb of each full-throttle pull). In it: Left / Right = RPM line, Up / Down = pull, S = Dyno settings, Esc / B = back" },
+            { "F3, Q or Ctrl+J","FN + R1",             "Next quick view (saved graph layouts: Edit > Quick views...); after the last one, the display values" },
+            { "T or Ctrl+I",    "FN + B",              "Table view (a map sent with F8): off / table + graph 1 / whole table. Also Edit > Table view" },
+            { "F4 or Ctrl+D",   "FN + L1",             "Dyno view on / off (HP / ft-lb of each full-throttle pull). In it: Left / Right = RPM line, Up / Down = pull, S (FN + A) = Dyno settings, FN + L1 or B = close" },
             { "Esc",            "B",                   "Close the setup / log list" },
         } },
         { "Desktop 3: 2D / 3D graph", {
@@ -9428,6 +9430,13 @@ static QString r36sControlsHtml()
             { "Drag",           "A + left stick",      "Turn the 3D view" },
             { "+ / -",          "R2 / L2",             "Zoom in / out around the crosshair" },
             { "Enter",          "Y",                   "Starting view, no zoom" },
+        } },
+        { "On-screen keyboard (Keyboard... buttons: names, ECU ID, revision)", {
+            { "Arrows",         "D-pad",               "Move between keys" },
+            { "Enter",          "Y",                   "Press the key (Shift = one capital letter, Del = back, Space)" },
+            { "-",              "Done key",            "OK: use the text" },
+            { "Esc",            "B",                   "Cancel" },
+            { "Type",           "-",                   "A real keyboard types too (PC)" },
         } },
         { "Set value window", {
             { "Left / Right",   "D-pad left / right",  "Pick a spot (far left = operation)" },

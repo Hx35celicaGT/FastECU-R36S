@@ -2464,8 +2464,8 @@ bool MainWindow::eventFilter(QObject *target, QEvent *event)
 
         // R36S: D-pad in the Calibration Data list. The list takes the keys only after it is tapped.
     //   Up / Down = move (Qt's own), Right = open a category and go to its first map,
-    //   Left = back to the category and close it, Enter (Y) = open the map, or bring it to the
-    //   front if it is already open (never closes it). While the list has the keys, the table
+    //   Left = back to the category and close it, Enter (Y) or A = open the map, or close it
+    //   if it is open (tick / untick). While the list has the keys, the table
     //   edit keys (+ / - and S) do nothing, so a table can't be changed by accident.
     if (target == ui->calibrationDataTreeWidget &&
         (event->type() == QEvent::KeyPress || event->type() == QEvent::ShortcutOverride))
@@ -2517,25 +2517,13 @@ bool MainWindow::eventFilter(QObject *target, QEvent *event)
         if (roms.isEmpty())
             return true;
         int romNumber = ui->calibrationFilesTreeWidget->indexOfTopLevelItem(roms.at(0));
-        int romIndex = roms.at(0)->text(2).toInt();
         bool isMap = false;
         int mapIndex = item->text(1).toInt(&isMap);
         if (!isMap || romNumber < 0 || romNumber >= 100 || !ecuCalDef[romNumber] ||
             mapIndex < 0 || mapIndex >= ecuCalDef[romNumber]->NameList.count() ||
             mapIndex >= ecuCalDef[romNumber]->VisibleList.count())
             return true;                  // ROM Info lines and anything else: nothing to open
-          if (key == Qt::Key_Select)
-              calibration_data_treewidget_item_selected(item);   // A: same as a tap - tick opens, untick closes
-          else if (ecuCalDef[romNumber]->VisibleList.at(mapIndex) == "1")
-        {
-            QString name = QString::number(romIndex) + "," + QString::number(mapIndex) + "," +
-                           ecuCalDef[romNumber]->NameList.at(mapIndex);
-            for (QMdiSubWindow *w : ui->mdiArea->subWindowList())
-                if (w->objectName().startsWith(name))
-                    ui->mdiArea->setActiveSubWindow(w);   // already open: to the front
-        }
-        else
-            calibration_data_treewidget_item_selected(item);   // opens it, same as a tap
+        calibration_data_treewidget_item_selected(item);   // R36S: Y or A: open the map, or close it if open (tick / untick)
         QPersistentModelIndex keep(tree->currentIndex());   // keep the D-pad in the list, on the same item
         QTimer::singleShot(100, tree, [tree, keep]() {
             tree->setFocus();
