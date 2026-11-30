@@ -22,6 +22,7 @@
 # FastECU-R36S/ with the programs, libraries, transfer / settings / report scripts and wait screens.
 # v2 2026-11-28: Tune Manager, Voryn, vtkbd, fastecu-transfer.sh, Settings / Shut Down, report;
 #                the old one-button transfer scripts are gone (transfers live in Tune Manager).
+# v3 2026-11-30: qt5ct plugins + dark colour set (Settings > Theme: Light / Dark), if in the chroot.
 #
 # Needs on the PC: sudo, zip, git. Needs in the chroot: pacman, ldd.
 
@@ -101,6 +102,23 @@ for dir in $PLUGINS; do
         ELF_FILES+=("$QT_PLUGIN_DIR/$dir/$(basename "$so")")
     done
 done
+ 
+# Dark look (Settings > Theme): qt5ct's two plugins by name (the platformthemes / styles folders
+# can also hold Qt's GTK plugin, which would pull in all of GTK) and its dark colour set.
+# Optional: without qt5ct in the chroot (pacman -S qt5ct) the release is light only.
+for so in platformthemes/libqt5ct.so styles/libqt5ct-style.so; do
+    if [ -f "$CHROOT$QT_PLUGIN_DIR/$so" ]; then
+        mkdir -p "$PKG/app/plugins/$(dirname "$so")"
+        cp "$CHROOT$QT_PLUGIN_DIR/$so" "$PKG/app/plugins/$so"
+        ELF_FILES+=("$QT_PLUGIN_DIR/$so")
+    else
+        echo "  (no $so in the chroot: no dark look in this release - pacman -S qt5ct)"
+    fi
+done
+if [ -f "$CHROOT/usr/share/qt5ct/colors/darker.conf" ]; then
+    mkdir -p "$PKG/app/qt5ct"
+    cp "$CHROOT/usr/share/qt5ct/colors/darker.conf" "$PKG/app/qt5ct/dark.conf"
+fi
 
 # ---------- every library those files need ----------
 # ldd runs inside the chroot. Libraries are stored under the name the program

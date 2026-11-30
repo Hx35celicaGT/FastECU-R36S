@@ -11,15 +11,21 @@
 #                                          /storage/.config/system.d on Arch R: /etc is read-only)
 #   r36s-settings.sh remove-boot           take it out again
 #   r36s-settings.sh status                CPU limit now, boot service on / off, settings file
+#   r36s-settings.sh qt-theme <app folder> the launchers: prints "qt5ct" when the dark look is on
+#                                          (and writes its settings), nothing for the normal light look
 #
 # Settings (default):
 #   cpu_khz=1008000       CPU held at this speed (min = max). 1008000 = the lockup fix of 2026-11-20.
 #                         auto = Arch R's own (408 - 1416 MHz, the speed changes by itself).
 #   pointer_speed=550     gamepad_mouse --speed (left stick pointer)
+#   theme=light           light = Qt's normal look; dark = dark colours for FastECU, Tune Manager and
+#                         Voryn (qt5ct, bundled in app/; colours only, same fonts and sizes). Used the
+#                         next time an app starts.
 #
 # v1 2026-11-25
 # v2 2026-11-25: boot service in /storage/.config/system.d (Arch R's place for your own services;
 #                /etc/systemd/system is read-only there), enabled with a link in that folder
+# v3 2026-11-30: theme=light|dark, qt-theme
 
 SYS="${R36S_SYS:-/sys}"                          # tests point these somewhere else
 # Where the boot service goes: Arch R's own folder for added services if it has one, else /etc
@@ -38,6 +44,7 @@ default() {
 	case "$1" in
 		cpu_khz) echo 1008000 ;;
 		pointer_speed) echo 550 ;;
+		theme) echo light ;;
 	esac
 }
 
@@ -56,6 +63,8 @@ set_value() {	# $1 = name, $2 = value
 		cpu_khz=auto) ;;
 		cpu_khz=*[!0-9]*|cpu_khz=) echo "ERROR: cpu_khz must be a speed in kHz (e.g. 1008000) or auto"; return 1 ;;
 		pointer_speed=*[!0-9]*|pointer_speed=) echo "ERROR: pointer_speed must be a number"; return 1 ;;
+		theme=light|theme=dark) ;;
+		theme=*) echo "ERROR: theme must be light or dark"; return 1 ;;
 	esac
 	if [ ! -f "$CONF" ]; then
 		printf '# FastECU-R36S unit settings (the Settings screen writes this file).\n# name=value, one per line. A missing line = the default.\n' > "$CONF"
@@ -104,6 +113,17 @@ cpu() {	# hold every CPU policy at cpu_khz (min = max), or give the speed back t
 	[ "$n" -gt 0 ] || { echo "CPU: no cpufreq policies found (nothing changed)"; return 0; }
 	p="$(ls -d "$SYS"/devices/system/cpu/cpufreq/policy* | head -n 1)"
 	echo "CPU: $want -> now $(cat "$p/scaling_min_freq") - $(cat "$p/scaling_max_freq") kHz ($n policies)"
+}
+ 
+qt_theme() {	# $1 = app folder. Dark: write qt5ct's settings (colours only: no style, no fonts, so
+	# nothing on the 640 x 480 screens moves) and print "qt5ct" for QT_QPA_PLATFORMTHEME.
+	# Light, or qt5ct not bundled: print nothing (Qt's normal look, exactly as before).
+	[ "$(get theme)" = dark ] || return 0
+	[ -f "$1/plugins/platformthemes/libqt5ct.so" ] && [ -f "$1/qt5ct/dark.conf" ] || return 0
+	dir="${XDG_CONFIG_HOME:-$HOME/.config}/qt5ct"
+	mkdir -p "$dir" 2>/dev/null || return 0
+	printf '[Appearance]\ncustom_palette=true\ncolor_scheme_path=%s\n' "$1/qt5ct/dark.conf" > "$dir/qt5ct.conf" 2>/dev/null || return 0
+	echo qt5ct
 }
 
 boot() {
@@ -161,6 +181,7 @@ status() {
 	p="$(ls -d "$SYS"/devices/system/cpu/cpufreq/policy* 2>/dev/null | head -n 1)"
 	[ -n "$p" ] && echo "CPU now: $(cat "$p/scaling_min_freq") - $(cat "$p/scaling_max_freq") kHz (setting: $(get cpu_khz))"
 	echo "Pointer speed: $(get pointer_speed)"
+	echo "Theme: $(get theme)"
 	if [ -f "$UNITDIR/$UNIT" ]; then
 		if [ -z "${R36S_UNITDIR:-}" ]; then
 			echo "Boot service: $(systemctl is-enabled "$UNIT" 2>/dev/null), last run: $(systemctl is-active "$UNIT" 2>/dev/null)"
@@ -181,5 +202,6 @@ case "$1" in
 	install-boot) install_boot ;;
 	remove-boot) remove_boot ;;
 	status) status ;;
-	*) sed -n '2,20p' "$0"; exit 2 ;;
+	qt-theme) qt_theme "$2" ;;
+	*) sed -n '2,26p' "$0"; exit 2 ;
 esac

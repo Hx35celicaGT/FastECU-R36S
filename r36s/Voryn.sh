@@ -115,6 +115,10 @@ SETTINGS="$PKG/r36s-settings.sh"
 if [ -f "$SETTINGS" ]; then
     sh "$SETTINGS" cpu
     POINTER_SPEED="$(sh "$SETTINGS" get pointer_speed)"
+    # Theme (Settings screen): dark = qt5ct with dark colours (bundled in app/); light = Qt's normal look
+    unset QT_QPA_PLATFORMTHEME
+    QT_THEME="$(sh "$SETTINGS" qt-theme "$APPDIR")"
+    [ -n "$QT_THEME" ] && export QT_QPA_PLATFORMTHEME="$QT_THEME"
 else
     for p in /sys/devices/system/cpu/cpufreq/policy*; do echo 1008000 > $p/scaling_max_freq; echo 1008000 > $p/scaling_min_freq; done
 fi

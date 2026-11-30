@@ -252,6 +252,7 @@ TmSettingsDialog::TmSettingsDialog(const QString &s, TmCore *c, QWidget *parent)
     if (!ok) pointer = 550;
     cpu = settingGet("cpu_khz");
     if (cpu.isEmpty()) cpu = "1008000";
+    theme = settingGet("theme") == "dark" ? "dark" : "light";
     stickCal = settingGet("stick_cal");
     build();
     showMain();
@@ -292,6 +293,21 @@ void TmSettingsDialog::build()
         nullptr,
         [this]() { return QString("Left / Right: 5% steps (not below 5%, so the screen never goes dark). "
                                   "Kept after a restart."); });
+ 
+    // Light / dark look of FastECU, Tune Manager and Voryn (r36s-settings.sh theme; the launchers
+    // apply it with qt5ct when an app starts)
+    auto toggleTheme = [this]() {
+        const QString v = theme == "dark" ? "light" : "dark";
+        QString err;
+        if (settingSet("theme", v, &err)) theme = v;
+        else if (!err.isEmpty()) message = err;
+    };
+    addRow("Theme",
+        [this]() { return arrows(theme == "dark" ? "Dark" : "Light"); },
+        [toggleTheme](int) { toggleTheme(); },
+        nullptr,                                     // Y does the same (toggle)
+        [this]() { return QString("Light or dark colours for FastECU, Tune Manager and Voryn. "
+                                  "Used the next time an app starts (map cells keep their colours)."); });
 
     // Menu music
     addRow("Menu music",

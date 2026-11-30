@@ -83,6 +83,7 @@ private:
     QStringList zones;
     QString zone;
     QString cpu;
+    QString theme;                  // R36S: "light" / "dark" (r36s-settings.sh theme)
 
     void addRow(const QString &name, std::function<QString()> value, std::function<void(int)> step,
                 std::function<void()> enter, std::function<QString()> about);
