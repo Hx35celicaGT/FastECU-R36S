@@ -9783,7 +9783,7 @@ static bool r36sGraphDoSendBack(QWidget *parent, bool ask)
     QString msg;
     QVector<double> all = r36sGraphSendBack(parent, ask, g.src, g.romId, g.map, index, value, sent, &msg);
     bool written = !all.isEmpty();
-    if (written && all.size() == rows * cols)
+    if (written && all.size() >= rows * cols)
     {
         for (int r = 0; r < rows; r++)
             for (int c = 0; c < cols; c++)
