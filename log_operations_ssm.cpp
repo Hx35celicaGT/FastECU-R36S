@@ -5684,7 +5684,7 @@ static QString r36sRomChangeText(const FileActions::EcuCalDefStructure *def, con
 // has a change log: its lines are replaced, and the status bar says so (no message window).
 static void r36sRomChangeLogWrite(QWidget *parent, const FileActions::EcuCalDefStructure *def, const QString &oldPath,
                                   const QByteArray &oldRom, const QByteArray &beforeChecksum, const QString &newPath,
-                                  bool resave)
+                                  bool resave, const QVector<int> &knownChecksum = QVector<int>())
 {
     if (!def || oldRom.isEmpty() || QFileInfo(newPath).size() != def->FullRomData.size())
         return;                                // nothing to compare with, or the save didn't happen
@@ -5696,10 +5696,33 @@ static void r36sRomChangeLogWrite(QWidget *parent, const FileActions::EcuCalDefS
     for (int p = 0; p < v2.size() && p < beforeChecksum.size(); p++)
         if (v2.at(p) != beforeChecksum.at(p))
             checksum[p] = 1;
+    // R36S: checksum bytes written by earlier saves of this ROM (the "Checksum bytes:" line of its
+    // change log). A plain Save only sees what the checksum fix changes this time; a byte it changed
+    // at an earlier save would otherwise show up as "changed outside known tables".
+    for (int p : knownChecksum)
+        if (p >= 0 && p < v2.size())
+            checksum[p] = 1;
  
     int tables = 0, outside = 0;
     QStringList names;
-    const QString text = r36sRomChangeText(def, oldRom, v2, checksum, of.fileName(), nf.fileName(), tables, names, outside);
+    QString text = r36sRomChangeText(def, oldRom, v2, checksum, of.fileName(), nf.fileName(), tables, names, outside);
+    // R36S: remember the checksum bytes in the header, as ranges ("0xFFB8A-0xFFB8B"), for the next plain Save
+    {
+        QStringList ranges;
+        for (int p = 0; p < checksum.size(); p++)
+        {
+            if (!checksum.at(p))
+                continue;
+            int q = p;
+            while (q + 1 < checksum.size() && checksum.at(q + 1))
+                q++;
+            ranges << ("0x" + QString::number(p, 16).toUpper() + (q == p ? QString() : "-0x" + QString::number(q, 16).toUpper()));
+            p = q;
+        }
+        const int headEnd = text.indexOf("\n\n");
+        if (!ranges.isEmpty() && headEnd >= 0)
+            text.insert(headEnd, "\nChecksum bytes: " + ranges.join(","));
+    }
     const QString logName = nf.completeBaseName() + "_changes.txt";
     QSaveFile f(nf.absolutePath() + "/" + logName);
     bool wrote = f.open(QIODevice::WriteOnly | QIODevice::Text);
@@ -5854,6 +5877,7 @@ void r36sRomChangeLogResave(QWidget *parent, const FileActions::EcuCalDefStructu
     if (!log.open(QIODevice::ReadOnly | QIODevice::Text))
         return;
     QString from;
+    QVector<int> knownChecksum;                // R36S: "Checksum bytes:" line of the earlier save
     while (!log.atEnd())
     {
         const QString line = QString::fromUtf8(log.readLine()).trimmed();
@@ -5863,7 +5887,20 @@ void r36sRomChangeLogResave(QWidget *parent, const FileActions::EcuCalDefStructu
             int cut = from.indexOf("   (");     // "   (the file the ROM was opened from ...)"
             if (cut >= 0)
                 from = from.left(cut).trimmed();
-            break;
+        }
+        else if (line.startsWith("Checksum bytes:"))
+        {
+            for (const QString &r : line.mid(15).split(',', Qt::SkipEmptyParts))
+            {
+                bool ok1 = false, ok2 = false;
+                const QStringList ab = r.trimmed().split('-');
+                int a = ab.value(0).trimmed().toInt(&ok1, 16);
+                int b = ab.size() > 1 ? ab.value(1).trimmed().toInt(&ok2, 16) : a;
+                if (!ok1 || (ab.size() > 1 && !ok2) || b < a || b - a > 4096)
+                    continue;
+                for (int p = a; p <= b; p++)
+                    knownChecksum << p;
+            }
         }
         if (line.isEmpty())
             break;                             // end of the header
@@ -5881,7 +5918,7 @@ void r36sRomChangeLogResave(QWidget *parent, const FileActions::EcuCalDefStructu
         return;
     }
     const QByteArray oldRom = old.readAll();
-    r36sRomChangeLogWrite(parent, def, oldPath, oldRom, beforeChecksum, path, true);
+     r36sRomChangeLogWrite(parent, def, oldPath, oldRom, beforeChecksum, path, true, knownChecksum);
 }
 // ===== end R36S ROM change log =====
 
