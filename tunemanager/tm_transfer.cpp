@@ -163,7 +163,7 @@ QString TmTransferDialog::makeReport(QString *err)
 void TmTransferDialog::showMenu()
 {
     state = Menu;
-    title->setText("Data Transfer   -   " + (car.isEmpty() ? QString("None (FastECU-Files)") : "Car: " + car));
+    title->setText("Data Transfer   -   " + (car.isEmpty() ? QString("None (FastECU-Files)") : "Car: " + TmCore::shownName(car)));
     list->show();
     finishBtn->hide();
     backBtn->hide();
@@ -246,7 +246,7 @@ void TmTransferDialog::start(int row)
             showText(Result, "Send zip", "Pick a car in Tune Manager first (Use this car). None has no zip.", "Y / B: back");
             return;
         }
-        showText(Busy, "Send zip", "Making the zip of " + car + "...", "");
+        showText(Busy, "Send zip", "Making the zip of " + TmCore::shownName(car) + "...", "");
         QString zip, err, reportDir, reportErr;
         if (reportInZip())
             reportDir = makeReport(&reportErr);      // no report: the zip is still made, without it
@@ -318,7 +318,7 @@ void TmTransferDialog::start(int row)
     if (mode == "tuning")
     {
         turnOn(QStringList() << "on" << "tuning",
-               "The FASTECU drive holds " + (car.isEmpty() ? QString("FastECU-Files (None)") : car + "'s folder")
+               "The FASTECU drive holds " + (car.isEmpty() ? QString("FastECU-Files (None)") : TmCore::shownName(car) + "'s folder")
                + ": ROMs, logs, notes, logging setup (not definitions).\n\n"
                "1. Copy, change or delete files on the phone / PC.\n"
                "2. Eject the drive on the phone / PC.\n"

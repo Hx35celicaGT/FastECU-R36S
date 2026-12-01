@@ -519,7 +519,7 @@ QString TmSettingsDialog::infoText()
     if (core)
     {
         const QString car = core->activeCar();
-        line("Active car", car.isEmpty() ? QString("None (FastECU-Files)") : car);
+        line("Active car", car.isEmpty() ? QString("None (FastECU-Files)") : TmCore::shownName(car));
     }
 
     QString os;

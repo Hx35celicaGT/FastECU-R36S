@@ -211,12 +211,13 @@ fill_drive() {	# $1 = mode, $2 = zip (zip-send)
 		cp -r "$FILES/definitions"/. "$MNT/Shared/" 2>>"$LOG"
 		{
 			printf 'MODE|defs\nCAR|%s\n' "$CAR"
-			printf 'MAP|Shared/|%s\n' "$FILES/definitions"
+			# The car's MAP first: a car in a group called "Shared" (Shared/WRX/) is still the car's
 			if [ -n "$CAR" ] && [ -d "$FILES/TuneManager/$CAR/definitions" ]; then
 				mkdir -p "$MNT/$CAR"
 				cp -r "$FILES/TuneManager/$CAR/definitions"/. "$MNT/$CAR/" 2>>"$LOG"
 				printf 'MAP|%s/|%s\n' "$CAR" "$FILES/TuneManager/$CAR/definitions"
 			fi
+			printf 'MAP|Shared/|%s\n' "$FILES/definitions"
 			printf 'DEFAULT|%s\n' "$FILES/definitions"        # anything new at the top -> Shared
 		} > "$STATE"
 		WHAT="Shared definitions"

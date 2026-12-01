@@ -102,9 +102,111 @@ QStringList TmCore::cars() const
     QStringList out;
     QDir d(tmDir());
     for (const QString &n : d.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase))
+    {
+        if (n.startsWith('.'))                              // .incoming, .receiving
+            continue;
         if (QFileInfo::exists(d.filePath(n + "/car.ini")))
             out << n;
+        else                                                // an owner: their cars one layer down
+        {
+            QDir p(d.filePath(n));
+            for (const QString &c : p.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase))
+                if (!c.startsWith('.') && QFileInfo::exists(p.filePath(c + "/car.ini")))
+                    out << n + "/" + c;
+        }
+    }
     return out;
+}
+
+QStringList TmCore::owners() const
+{
+    QStringList out;
+    QDir d(tmDir());
+    for (const QString &n : d.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase))
+        if (!n.startsWith('.') && !QFileInfo::exists(d.filePath(n + "/car.ini")))
+            out << n;
+    return out;
+}
+
+QString TmCore::ownerOf(const QString &car)
+{
+    return car.contains('/') ? car.section('/', 0, 0) : QString();
+}
+
+QString TmCore::shortName(const QString &car)
+{
+    return car.section('/', -1);
+}
+
+QString TmCore::shownName(const QString &car)
+{
+    return QString(car).replace("/", " / ");
+}
+
+QString TmCore::safeCarName(const QString &name)
+{
+    QStringList parts;
+    for (const QString &p : QString(name).replace('\\', '/').split('/'))
+    {
+        const QString s = safeName(p);
+        if (!s.isEmpty())
+            parts << s;
+    }
+    while (parts.size() > 2)
+        parts.removeFirst();
+    return parts.join('/');
+}
+
+bool TmCore::moveCar(const QString &car, const QString &owner, QString *newName, QString *err, QString *warning)
+{
+    if (newName) *newName = car;
+    const QString p = owner.trimmed();
+    if (p != safeName(p))
+    {
+        if (err) *err = "An owner name can only use letters, numbers, space, - _ and .";
+        return false;
+    }
+    const QString to = p.isEmpty() ? shortName(car) : p + "/" + shortName(car);
+    if (to == car)
+        return true;
+    if (!p.isEmpty() && QFileInfo::exists(carDir(p) + "/car.ini"))
+    {
+        if (err) *err = "\"" + p + "\" is a car, not an owner.";
+        return false;
+    }
+    if (QFileInfo::exists(carDir(to)))
+    {
+        if (err) *err = "\"" + shownName(to) + "\" already exists.";
+        return false;
+    }
+    const bool active = (car == activeCar());
+    if (active && fastEcuRunning())
+    {
+        if (err) *err = "FastECU is running. Close FastECU first, then move the car.";
+        return false;
+    }
+    QDir().mkpath(QFileInfo(carDir(to)).absolutePath());
+    if (!QDir().rename(carDir(car), carDir(to)))
+    {
+        if (err) *err = "Could not move " + carDir(car) + " to " + carDir(to);
+        return false;
+    }
+    if (!ownerOf(car).isEmpty())
+        QDir().rmdir(carDir(ownerOf(car)));        // the old group's folder, only if it is empty now
+    if (newName) *newName = to;
+    if (active)
+    {
+        // Still the active car: FastECU's folders point to the new place
+        {
+            QSettings s(iniFile(), QSettings::IniFormat);
+            s.setValue("General/active", to);
+            s.sync();
+        }
+        QString e2;
+        if (!use(to, &e2) && warning)
+            *warning = "Moved, but FastECU's folders were not updated: " + e2;
+    }
+    return true;
 }
 
 QString TmCore::activeCar() const
@@ -167,15 +269,27 @@ bool TmCore::saveCar(const TmCar &c, QString *err) const
 
 bool TmCore::createCar(const TmCar &c, QString *err) const
 {
-    if (c.name.isEmpty() || c.name != safeName(c.name))
+    // "WRX" or "Victor/WRX": each part letters, numbers, space - _ .
+    const QStringList parts = c.name.split('/');
+    bool nameOk = !c.name.isEmpty() && parts.size() <= 2;
+    for (const QString &p : parts)
+        if (p.isEmpty() || p != safeName(p))
+            nameOk = false;
+    if (!nameOk)
     {
-        if (err) *err = "Car name can only use letters, numbers, space, - _ and .";
+        if (err) *err = "Car and owner names can only use letters, numbers, space, - _ and .";
+        return false;
+    }
+    if (parts.size() == 2 && QFileInfo::exists(carDir(parts.at(0)) + "/car.ini"))
+    {
+        if (err) *err = "\"" + parts.at(0) + "\" is a car, not an owner.";
         return false;
     }
     QString dir = carDir(c.name);
     if (QFileInfo::exists(dir))
     {
-        if (err) *err = "A car called \"" + c.name + "\" already exists.";
+        if (err) *err = QString(parts.size() == 1 && !QFileInfo::exists(dir + "/car.ini") ? "An owner" : "A car")
+                        + " called \"" + shownName(c.name) + "\" already exists.";
         return false;
     }
     for (const char *sub : { "roms", "datalogs", "log_setups", "import", "export" })
@@ -752,9 +866,11 @@ bool TmCore::sendZip(const QString &car, QString *zipPath, QString *err, const Q
     }
     const QString dir = carDir(car) + "/export";
     QDir().mkpath(dir);
-    QString path = dir + "/" + car + "_" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + ".zip";
+    // "Victor/WRX" -> Victor_WRX_<date>.zip; inside, the files stay under Victor/WRX/
+    const QString base = QString(car).replace('/', '_');
+    QString path = dir + "/" + base + "_" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + ".zip";
     for (int n = 2; QFileInfo::exists(path); n++)
-        path = dir + "/" + car + "_" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + "_" + QString::number(n) + ".zip";
+        path = dir + "/" + base + "_" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + "_" + QString::number(n) + ".zip";
     QList<TmZipSource> sources;
     TmZipSource carFiles;
     carFiles.baseDir = carDir(car);
@@ -779,18 +895,27 @@ bool TmCore::sendZip(const QString &car, QString *zipPath, QString *err, const Q
     return true;
 }
 
-// The car a zip holds: "<car>/car.ini" inside (made by Send zip), or car.ini at the top
-// (someone zipped the folder's contents): then the name comes from the zip's file name.
+// The car a zip holds: "<car>/car.ini" or "<owner>/<car>/car.ini" inside (made by Send zip),
+// or car.ini at the top (someone zipped the folder's contents): then the name comes from the
+// zip's file name.
 static QString tmZipCarPrefix(const QList<TmZipEntry> &entries, const QString &zip, QString *car)
 {
+    QString best;
+    int bestDepth = 3;
     for (const TmZipEntry &e : entries)
     {
         const QString n = QString(e.name).replace('\\', '/');
-        if (n.count('/') == 1 && n.endsWith("/car.ini", Qt::CaseInsensitive))
+        const int depth = n.count('/');
+        if (depth >= 1 && depth < bestDepth && n.endsWith("/car.ini", Qt::CaseInsensitive))
         {
-            *car = n.section('/', 0, 0);
-            return *car + "/";
+            best = n.left(n.length() - 8);            // without "/car.ini"
+            bestDepth = depth;
         }
+    }
+    if (!best.isEmpty())
+    {
+        *car = best;
+        return best + "/";
     }
     for (const TmZipEntry &e : entries)
         if (e.name.compare("car.ini", Qt::CaseInsensitive) == 0)
@@ -825,7 +950,7 @@ bool TmCore::peekZip(const QString &zip, QString *car, int *files, QDateTime *ne
             if (!last.isValid() || e.modified > last)
                 last = e.modified;
         }
-    if (car) *car = safeName(name);
+    if (car) *car = safeCarName(name);
     if (files) *files = n;
     if (newest) *newest = last;
     return true;
@@ -854,10 +979,23 @@ bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes,
         return false;
     QString zipCar;
     const QString prefix = tmZipCarPrefix(entries, zip, &zipCar);
-    const QString car = safeName(zipCar);
+    QString car = safeCarName(zipCar);
     if (car.isEmpty())
     {
         if (err) *err = QFileInfo(zip).fileName() + " is not a car zip (no car.ini in it). Make it with Send zip.";
+        return false;
+    }
+    // "Victor/WRX" but Victor is a car here (not an owner): the car goes at the top
+    const QString owner = ownerOf(car);
+    if (!owner.isEmpty() && QFileInfo::exists(carDir(owner) + "/car.ini"))
+    {
+        if (notes) *notes << "\"" + owner + "\" is a car here, not an owner: loaded as \"" + shortName(car) + "\".";
+        car = shortName(car);
+    }
+    // An owner's folder is never replaced by a car
+    if (QFileInfo::exists(carDir(car)) && !QFileInfo::exists(carDir(car) + "/car.ini"))
+    {
+        if (err) *err = "\"" + car + "\" is an owner's folder here, not a car. Nothing was changed.";
         return false;
     }
     // Unpack next to the cars first: the car is only replaced once everything unpacked fine
@@ -890,6 +1028,7 @@ bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes,
             return false;
         }
     }
+    QDir().mkpath(QFileInfo(dir).absolutePath());     // the owner's folder
     if (!QFile::rename(tmp, dir))
     {
         if (err) *err = "Could not put the new " + car + " folder in place (" + tmp + ").";

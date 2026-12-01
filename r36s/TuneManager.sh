@@ -93,9 +93,10 @@ set_menu_picture() {   # $1 = active car ("" = None)
     fi
 }
 
-set_menu_name() {      # $1 = active car ("" = None). Car names are letters, digits, space . - _
+set_menu_name() {      # $1 = active car ("" = None). Names are letters, digits, space . - _
+                       # and "Group/Car" for a car in a group -> "Tune Manager - Victor / WRX"
     G="$HERE/gamelist.xml"
-    NAME="Tune Manager - ${1:-None}"
+    NAME="Tune Manager - $(printf '%s' "${1:-None}" | sed 's#/# / #')"
     [ -f "$G" ] || printf '<?xml version="1.0"?>\n<gameList>\n</gameList>\n' > "$G"
     if grep -q "<path>./TuneManager.sh</path>" "$G"; then
         # rename inside the <game> block that has our path

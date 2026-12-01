@@ -48,11 +48,23 @@ public:
     QString carDir(const QString &car) const { return tmDir() + "/" + car; }
     QString cfgFile() const { return m_cfg; }
 
-    QStringList cars() const;                  // folders with a car.ini, sorted
+    // A car is a folder with a car.ini: TuneManager/<car>/ or, one more layer, an owner's car
+    // TuneManager/<owner>/<car>/ (the owner folder has no car.ini). Its name is the path
+    // under TuneManager/: "WRX" or "Victor/WRX".
+    QStringList cars() const;                  // folders with a car.ini (also one layer down), sorted
+    QStringList owners() const;                // folders under TuneManager/ without a car.ini, sorted
+    static QString ownerOf(const QString &car);    // "Victor/WRX" -> "Victor", "WRX" -> ""
+    static QString shortName(const QString &car);   // "Victor/WRX" -> "WRX"
+    static QString shownName(const QString &car);   // "Victor/WRX" -> "Victor / WRX" (screens)
+    static QString safeCarName(const QString &name); // safeName for each part, at most owner/car
     QString activeCar() const;                 // "" = None
     bool loadCar(const QString &name, TmCar &c) const;
     bool saveCar(const TmCar &c, QString *err) const;
     bool createCar(const TmCar &c, QString *err) const;   // folders + about.txt + car.ini
+    // Move a car to another owner ("" = no owner, top of TuneManager/). The active car stays
+    // active (FastECU's folders follow it). *newName = its name after the move.
+    // *warning = moved, but something after it didn't work.
+    bool moveCar(const QString &car, const QString &owner, QString *newName, QString *err, QString *warning);
 
     QList<TmProtocol> protocols() const;       // from protocols.cfg next to fastecu.cfg, sorted by name
     int protocolId(const TmCar &c) const;      // protocol_id to write (-1 = leave FastECU's)

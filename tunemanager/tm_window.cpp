@@ -55,6 +55,9 @@
 
 static const char *NONE_TEXT = "None - use FastECU-Files";
 
+// Owner name lines in the car list: Qt::UserRole + 1 = the owner (cars: empty)
+static const int TM_OWNER_ROLE = Qt::UserRole + 1;
+
 // R36S mode (set by TmWindow::setR36s): dialogs full screen, D-pad friendly
 static bool g_tmR36s = false;
 
@@ -241,6 +244,7 @@ TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
 
     connect(carList, &QListWidget::currentRowChanged, this, [this]() { showDetails(); });
     connect(carList, &QListWidget::itemDoubleClicked, this, [this]() { useCar(); });
+    carList->installEventFilter(this);      // Left / Right fold / open an owner
     connect(newBtn, &QPushButton::clicked, this, [this]() { newCar(); });
     connect(editBtn, &QPushButton::clicked, this, [this]() { editCar(); });
     connect(useBtn, &QPushButton::clicked, this, [this]() { useCar(); });
@@ -250,7 +254,17 @@ TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
     connect(transferBtn, &QPushButton::clicked, this, [this]() { dataTransfer(); });
 
     resize(780, 480);
-    refresh(core->activeCar());
+    // Start: every owner folded. The active car is picked, or its owner's line ("▸ Victor (3)  ▶")
+    const QString act = core->activeCar();
+    if (TmCore::ownerOf(act).isEmpty())
+        refresh(act);
+    else
+    {
+        refresh(QString());
+        for (int r = 0; r < carList->count(); r++)
+            if (carList->item(r)->data(TM_OWNER_ROLE).toString() == TmCore::ownerOf(act))
+                carList->setCurrentRow(r);
+    }
 }
 
 QString TmWindow::selectedCar() const
@@ -259,23 +273,98 @@ QString TmWindow::selectedCar() const
     return it ? it->data(Qt::UserRole).toString() : QString();
 }
 
+QString TmWindow::selectedOwner() const
+{
+    QListWidgetItem *it = carList->currentItem();
+    return it ? it->data(TM_OWNER_ROLE).toString() : QString();
+}
+
+// "▾ Victor" open, "▸ Victor (3)" folded; "  ▶" = the active car is in it
+QString TmWindow::ownerLineText(const QString &owner, bool folded) const
+{
+    int n = 0;
+    bool active = false;
+    for (const QString &c : core->cars())
+        if (TmCore::ownerOf(c) == owner)
+        {
+            n++;
+            if (c == core->activeCar())
+                active = true;
+        }
+    QString t = QString(folded ? "▸ " : "▾ ") + owner;
+    if (folded)
+        t += QString("  (%1)").arg(n) + (active ? "  ▶" : "");
+    return t;
+}
+
+// Fold / open an owner: its cars are hidden / shown (remembered in tunemanager.ini)
+void TmWindow::toggleOwner(QListWidgetItem *header, int open)
+{
+    if (!header)
+        return;
+    const QString owner = header->data(TM_OWNER_ROLE).toString();
+    if (owner.isEmpty())
+        return;
+    const bool wasFolded = !openOwners.contains(owner);
+    const bool fold = (open < 0) ? !wasFolded : (open == 0);
+    if (fold == wasFolded)
+        return;
+    if (fold)
+        openOwners.removeAll(owner);
+    else
+        openOwners << owner;
+    for (int r = carList->row(header) + 1; r < carList->count(); r++)
+    {
+        QListWidgetItem *it = carList->item(r);
+        if (!it->data(TM_OWNER_ROLE).toString().isEmpty())
+            break;                                   // the next owner
+        if (TmCore::ownerOf(it->data(Qt::UserRole).toString()) != owner)
+            break;
+        it->setHidden(fold);
+    }
+    header->setText(ownerLineText(owner, fold));
+}
+
 void TmWindow::refresh(const QString &select)
 {
     const QString active = core->activeCar();
-    activeLabel->setText("Active: " + (active.isEmpty() ? QString(NONE_TEXT) : active));
+    activeLabel->setText("Active: " + (active.isEmpty() ? QString(NONE_TEXT) : TmCore::shownName(active)));
 
     carList->clear();
-    QStringList names;
-    names << QString() << core->cars();
-    for (const QString &n : names)
-    {
-        QString text = n.isEmpty() ? QString(NONE_TEXT) : n;
+    // None, cars without an owner, then each owner (a heading the D-pad skips) with their cars
+    auto addCar = [&](const QString &n, const QString &indent) {
+        QString text = n.isEmpty() ? QString(NONE_TEXT) : TmCore::shortName(n);
         if (n == active)
             text = "▶ " + text;    // marks the active one
-        QListWidgetItem *it = new QListWidgetItem(text, carList);
+        QListWidgetItem *it = new QListWidgetItem(indent + text, carList);
         it->setData(Qt::UserRole, n);
         if (n == select)
             carList->setCurrentItem(it);
+    };
+    const QStringList all = core->cars();
+    addCar(QString(), QString());
+    for (const QString &n : all)
+        if (TmCore::ownerOf(n).isEmpty())
+            addCar(n, QString());
+    // Owner lines: Y / double-click folds or opens; Left folds, Right opens
+    // Owners start folded; the owner of the car to show is opened
+    const QString selOwner = TmCore::ownerOf(select);
+    if (!selOwner.isEmpty() && !openOwners.contains(selOwner))
+        openOwners << selOwner;
+    for (const QString &owner : core->owners())        // every owner, also one with no cars yet
+    {
+        const bool fold = !openOwners.contains(owner);
+        QListWidgetItem *h = new QListWidgetItem(ownerLineText(owner, fold), carList);
+        h->setData(TM_OWNER_ROLE, owner);
+        QFont f = h->font();
+        f.setBold(true);
+        h->setFont(f);
+        for (const QString &n : all)
+            if (TmCore::ownerOf(n) == owner)
+            {
+                addCar(n, "      ");
+                carList->item(carList->count() - 1)->setHidden(fold);
+            }
     }
     if (!carList->currentItem())
         carList->setCurrentRow(0);
@@ -284,6 +373,33 @@ void TmWindow::refresh(const QString &select)
 
 void TmWindow::showDetails()
 {
+    const QString owner = selectedOwner();
+    if (!owner.isEmpty())
+    {
+        // An owner's name line: no car picked
+        saveNotes();
+        loadNotes(QString());
+        editBtn->setEnabled(false);
+        sendZipBtn->setEnabled(false);
+        useBtn->setText("Use this car");
+        useBtn->setEnabled(false);
+        for (int t = 1; t <= 3; t++)
+            tabs->setTabEnabled(t, false);
+        tabs->setCurrentIndex(0);
+        if (!watcher->directories().isEmpty())
+            watcher->removePaths(watcher->directories());
+        QStringList mine;
+        for (const QString &c : core->cars())
+            if (TmCore::ownerOf(c) == owner)
+                mine << TmCore::shortName(c).toHtmlEscaped();
+        details->setText("<b>" + owner.toHtmlEscaped() + "</b>   (owner)<br><br>"
+                         + (mine.isEmpty() ? QString("No cars yet.") : "Cars: " + mine.join(", "))
+                         + "<br><br>" + (r36s ? "Y" : "Double-click") + " folds / opens the list of cars "
+                         + "(Left folds, Right opens)."
+                         + "<br>New car puts a car under " + owner.toHtmlEscaped() + "."
+                         + "<br>Edit car &gt; Owner moves a car to another owner.");
+        return;
+    }
     const QString car = selectedCar();
     const bool isActive = (car == core->activeCar());
     editBtn->setEnabled(!car.isEmpty());
@@ -372,7 +488,7 @@ void TmWindow::showDetails()
     int roms = QDir(dir + "/roms").entryList(QDir::Files).count();
     int logs = QDir(dir + "/datalogs").entryList(QStringList() << "*.csv", QDir::Files).count();
 
-    h = "<b>" + car.toHtmlEscaped() + "</b>" + (isActive ? "  (active)" : "") + "<br><br>";
+    h = "<b>" + TmCore::shownName(car).toHtmlEscaped() + "</b>" + (isActive ? "  (active)" : "") + "<br><br>";
     h += "Protocol: " + protoText.toHtmlEscaped().replace("&lt;i&gt;", "<i>").replace("&lt;/i&gt;", "</i>") + "<br>";
     h += "Flash: " + c.flashTransport.toHtmlEscaped() + "&nbsp;&nbsp;&nbsp; Log: " + c.logTransport.toHtmlEscaped()
          + " / " + c.logProtocol.toHtmlEscaped() + "<br><br>";
@@ -393,10 +509,11 @@ void TmWindow::showDetails()
 void TmWindow::newCar()
 {
     TmCarDialog dlg(core, QString(), this);
+    dlg.setOwner(selectedOwner().isEmpty() ? TmCore::ownerOf(selectedCar()) : selectedOwner());   // the owner picked in the list
     if (dlg.exec() != QDialog::Accepted)
         return;
     refresh(dlg.carName());
-    if (QMessageBox::question(this, "Tune Manager", "Use \"" + dlg.carName() + "\" now?",
+    if (QMessageBox::question(this, "Tune Manager", "Use \"" + TmCore::shownName(dlg.carName()) + "\" now?",
                               QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes)
         useCar();
 }
@@ -406,16 +523,20 @@ void TmWindow::editCar()
     const QString car = selectedCar();
     if (car.isEmpty())
         return;
+    saveNotes();                        // the folder may move (other owner)
     TmCarDialog dlg(core, car, this);
     if (dlg.exec() != QDialog::Accepted)
         return;
-    refresh(car);
-    if (car == core->activeCar() &&
+    const QString now = dlg.carName();  // "Victor/WRX" after a move to Victor
+    if (now != car)
+        loadNotes(now);
+    refresh(now);
+    if (now == core->activeCar() &&
         QMessageBox::question(this, "Tune Manager", "This car is active. Apply the changes to FastECU now?",
                               QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes)
     {
         QString err;
-        if (!core->use(car, &err))
+        if (!core->use(now, &err))
             QMessageBox::warning(this, "Tune Manager", err);
         else
             QMessageBox::information(this, "Tune Manager", "Applied. Start FastECU to use it.");
@@ -424,6 +545,11 @@ void TmWindow::editCar()
 
 void TmWindow::useCar()
 {
+    if (!selectedOwner().isEmpty())                 // Y / double-click on an owner: fold / open
+    {
+        toggleOwner(carList->currentItem(), -1);
+        return;
+    }
     const QString car = selectedCar();
     if (car == core->activeCar())
         return;
@@ -449,11 +575,16 @@ void TmWindow::useCar()
         return;
     }
     QMessageBox::information(this, "Tune Manager",
-        "FastECU is now set to " + (car.isEmpty() ? QString(NONE_TEXT) : car) + ".\nStart FastECU to use it.");
+        "FastECU is now set to " + (car.isEmpty() ? QString(NONE_TEXT) : TmCore::shownName(car)) + ".\nStart FastECU to use it.");
 }
 
 void TmWindow::openFolder()
 {
+    if (!selectedOwner().isEmpty())
+    {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(core->carDir(selectedOwner())));
+        return;
+    }
     const QString car = selectedCar();
     QDesktopServices::openUrl(QUrl::fromLocalFile(car.isEmpty() ? core->filesRoot() : core->carDir(car)));
 }
@@ -1043,6 +1174,28 @@ void TmWindow::setR36s(const QString &openFile)
 
 bool TmWindow::eventFilter(QObject *obj, QEvent *ev)
 {
+    if (obj == carList && ev->type() == QEvent::KeyPress)
+    {
+        // Left: fold the owner (from one of its cars too: goes to the owner's line). Right: open it.
+        const int k = static_cast<QKeyEvent *>(ev)->key();
+        QListWidgetItem *it = carList->currentItem();
+        if (it && (k == Qt::Key_Left || k == Qt::Key_Right))
+        {
+            QListWidgetItem *header = nullptr;
+            if (!it->data(TM_OWNER_ROLE).toString().isEmpty())
+                header = it;
+            else if (k == Qt::Key_Left && !TmCore::ownerOf(it->data(Qt::UserRole).toString()).isEmpty())
+                for (int r = carList->row(it) - 1; r >= 0 && !header; r--)
+                    if (!carList->item(r)->data(TM_OWNER_ROLE).toString().isEmpty())
+                        header = carList->item(r);
+            if (header)
+            {
+                carList->setCurrentItem(header);
+                toggleOwner(header, k == Qt::Key_Right ? 1 : 0);
+                return true;
+            }
+        }
+    }
     if (r36s && ev->type() == QEvent::KeyPress)
     {
         int k = static_cast<QKeyEvent *>(ev)->key();
@@ -1331,7 +1484,7 @@ QImage TmCropDialog::result() const
 TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
     : QDialog(parent), core(c), name(carName), isNew(carName.isEmpty())
 {
-    setWindowTitle(isNew ? "New car" : "Edit car - " + carName);
+    setWindowTitle(isNew ? "New car" : "Edit car - " + TmCore::shownName(carName));
     for (const TmProtocol &p : core->protocols())
         if (p.id >= 0)               // same ones FastECU's Select protocol can set
             protocols << p;
@@ -1362,7 +1515,30 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
     QFormLayout *form = new QFormLayout;
     lay->addLayout(form);
 
-    nameEdit = new QLineEdit(carName);
+    // Group (owner's name): only groups the cars in the list (TuneManager/<group>/<car>/).
+    // Edit: another group moves the car's folder. A new name makes a new group.
+    ownerBox = new QComboBox;
+    ownerBox->setEditable(true);
+    ownerBox->setInsertPolicy(QComboBox::NoInsert);
+    ownerBox->addItem(QString());
+    ownerBox->addItems(core->owners());
+    ownerBox->lineEdit()->setPlaceholderText("none - e.g. Victor");
+    ownerBox->setCurrentText(TmCore::ownerOf(carName));
+    ownerBox->setToolTip("The owner's name the car is listed under (e.g. Victor). Pick one or type a new one.");
+    {
+        QHBoxLayout *orow = new QHBoxLayout;
+        orow->addWidget(ownerBox, 1);
+        QPushButton *kbOwner = new QPushButton("Keyboard");
+        orow->addWidget(kbOwner);
+        connect(kbOwner, &QPushButton::clicked, this, [this]() {
+            QString t = ownerBox->currentText();
+            if (tmKeyboardText(this, "Owner", "Owner:", t))
+                ownerBox->setCurrentText(t);
+        });
+        form->addRow("Owner:", orow);
+    }
+
+    nameEdit = new QLineEdit(TmCore::shortName(carName));
     nameEdit->setPlaceholderText("e.g. WRX MeRpMod");
     nameEdit->setEnabled(isNew);
     if (isNew)
@@ -1599,6 +1775,12 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
     }
 }
 
+void TmCarDialog::setOwner(const QString &owner)
+{
+    if (isNew)
+        ownerBox->setCurrentText(owner);
+}
+
 void TmCarDialog::protocolChanged()
 {
     int i = protocolBox->currentIndex();
@@ -1816,6 +1998,8 @@ void TmCarDialog::pickPicture()
 void TmCarDialog::accept()
 {
     QString err;
+    const QString ownerTyped = ownerBox->currentText().trimmed();
+    const QString owner = TmCore::safeName(ownerTyped);
     if (isNew)
     {
         name = TmCore::safeName(nameEdit->text());
@@ -1824,10 +2008,18 @@ void TmCarDialog::accept()
             QMessageBox::warning(this, "New car", "Type a name for the car.");
             return;
         }
-        if (name != nameEdit->text().trimmed() &&
-            QMessageBox::question(this, "New car", "The folder will be called:\n" + name + "\nOK?",
+        if ((name != nameEdit->text().trimmed() || owner != ownerTyped) &&
+            QMessageBox::question(this, "New car", "The folder will be called:\n"
+                                  + (owner.isEmpty() ? name : owner + "/" + name) + "\nOK?",
                                   QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
             return;
+        if (!owner.isEmpty())
+            name = owner + "/" + name;
+    }
+    else if (owner != ownerTyped)
+    {
+        QMessageBox::warning(this, windowTitle(), "An owner name can only use letters, numbers, space, - _ and .");
+        return;
     }
     if (loggerFromList->isChecked() && loggerChosen.isEmpty())
     {
@@ -1839,6 +2031,20 @@ void TmCarDialog::accept()
         QMessageBox::question(this, windowTitle(), "No RomRaider file is ticked. Save anyway?",
                               QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
         return;
+
+    // Edit: another owner = the car's folder moves (everything else about the car stays the same)
+    if (!isNew && owner != TmCore::ownerOf(name))
+    {
+        QString moved, warning;
+        if (!core->moveCar(name, owner, &moved, &err, &warning))
+        {
+            QMessageBox::warning(this, windowTitle(), err);
+            return;
+        }
+        name = moved;
+        if (!warning.isEmpty())
+            QMessageBox::warning(this, windowTitle(), warning);
+    }
 
     TmCar c;
     c.name = name;

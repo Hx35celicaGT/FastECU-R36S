@@ -10,6 +10,7 @@
 
 class QLabel;
 class QListWidget;
+class QListWidgetItem;
 class QPushButton;
 class QLineEdit;
 class QComboBox;
@@ -54,7 +55,11 @@ private:
     QTimer *refreshTimer;
     void refreshFileLists();
 
-    QString selectedCar() const;   // "" = None
+    QString selectedCar() const;   // "" = None (or an owner's name is picked)
+    QString selectedOwner() const; // the owner's name line picked in the list ("" = a car / None)
+    void toggleOwner(QListWidgetItem *header, int open);   // open: 1 = open, 0 = fold, -1 = the other way
+    QString ownerLineText(const QString &owner, bool folded) const;
+    QStringList openOwners;        // owners opened in the list (all folded when Tune Manager starts)
     void refresh(const QString &select = QString());
     void showDetails();
     void newCar();
@@ -96,7 +101,8 @@ class TmCarDialog : public QDialog
     Q_OBJECT
 public:
     TmCarDialog(TmCore *core, const QString &carName, QWidget *parent = nullptr);   // "" = new car
-    QString carName() const { return name; }
+    QString carName() const { return name; }      // "Victor/WRX" for a car with an owner
+    void setOwner(const QString &owner);           // New car: start in this group
 
 private:
     TmCore *core;
@@ -105,6 +111,7 @@ private:
     QList<TmProtocol> protocols;  // only the ones FastECU can select (id >= 0)
 
     QLineEdit *nameEdit;
+    QComboBox *ownerBox;
     QComboBox *protocolBox, *flashBox, *logBox;
     QLabel *logProtocolLabel;
     QRadioButton *ecuflashRadio, *romraiderRadio;
