@@ -9014,16 +9014,22 @@ private:
 
 // ===== R36S 2D / 3D graph (desktop 3) =====
 // A map window's title-bar menu (click the icon at its top-left) has "Send To 2D/3D Graph",
-// "Send X axis To 2D Graph" and "Send Y axis To 2D Graph". The table is drawn here as a picture
-// only: nothing on this page can be changed. Only one graph is shown; sending another replaces it.
+// "Send X axis To 2D Graph" and "Send Y axis To 2D Graph". The graph is a copy of the map taken when
+// it is sent. Only one graph is shown; sending another replaces it.
+// R36S: a map sent with Send To 2D/3D Graph can be changed here, one cell at a time: the step keys
+// change only the crosshair cell of the copy (same steps as the table), changed cells get a white
+// square, and S (FN+A) sends them back into the map they came from (one Ctrl+Z there undoes it).
+// Bigger changes (add / multiply / interpolate over many cells) stay in the table.
 //   2D/3D:  a 3D map is drawn as a coloured surface; a map with one axis as a line.
 //   X axis: the map values against the X axis, one line for each Y row.
 //   Y axis: the map values against the Y axis, one line for each X column.
 // Crosshair: one table cell is marked, and its axis values and value are shown along the bottom.
 //   D-pad = move the crosshair one cell (in the direction it looks on screen)
 //   B (Esc) = put the crosshair on the point under the stick pointer (only while the pointer shows)
-//   A + stick (drag) = turn the 3D view       R2 / L2 (+ / -) = zoom in / out around the crosshair
-//   Y (Enter) = starting view and no zoom; the crosshair stays where it is
+//   A + stick (drag) = turn the 3D view       right stick / wheel (Page Up / Down) = zoom in / out
+//   R2 / L2 (Ctrl++ / Ctrl+-) = fine step, FN+R2 / FN+L2 (+ / -) = coarse step of the crosshair cell
+//   FN+A (S) = send back to the table    FN+Select (Ctrl+Z) = put the crosshair cell back
+//   X (right-click) = menu    Y (Enter) = starting view and no zoom; the crosshair stays where it is
 #include <algorithm>
 #include <QKeyEvent>
 #include <QCursor>
@@ -9037,8 +9043,51 @@ struct R36SGraph
     QVector<double> x, y;           // axis positions (true values, or 0..n-1 for label axes)
     QStringList xText, yText;       // axis labels as shown in the table
     QVector<QVector<double> > z;    // z[row][col]: row = Y index, col = X index
+// R36S: where the copy came from (Send To 2D/3D Graph only); src = nullptr: it can't be changed
+    const void *src = nullptr;      // the calibration (checked again before every step and send)
+    QString romId;
+    int map = -1;                   // map number in that calibration
+    int dec = -1;                   // decimals the map shows (-1 = by the value range)
+    QVector<QVector<double> > z0;   // the values when sent: a cell is changed when z differs
 };
 static R36SGraph r36sGraph;
+static R36SGraph r36sGraphPending;  // R36S: r36sGraphSource -> the next r36sGraphShow
+ 
+// R36S: in menu_actions.cpp (they check the ROM is still open, then step / write like the table)
+double r36sGraphStepValue(const void *def, const QString &romId, int map, double value, const QString &action, QString *why);
+QVector<double> r36sGraphSendBack(QWidget *parent, bool ask, const void *def, const QString &romId, int map,
+                                  const QVector<int> &index, const QVector<double> &value, const QVector<double> &sent, QString *msg);
+ 
+static bool r36sGraphChanged(const R36SGraph &g, int row, int col)
+{
+    if (!g.src || row < 0 || row >= g.z.size() || row >= g.z0.size() || col < 0 ||
+        col >= g.z.at(row).size() || col >= g.z0.at(row).size())
+        return false;
+    return qAbs(g.z.at(row).at(col) - g.z0.at(row).at(col)) > 1e-9;
+}
+ 
+static int r36sGraphChangedCount(const R36SGraph &g)
+{
+    int n = 0;
+    for (int r = 0; r < g.z.size(); r++)
+        for (int c = 0; c < g.z.at(r).size(); c++)
+            if (r36sGraphChanged(g, r, c))
+                n++;
+    return n;
+}
+ 
+// A short message in the top line for a few seconds (sent, at the limit, ROM closed ...)
+static QString r36sGraphNote;
+static QElapsedTimer r36sGraphNoteAge;
+ 
+// A changed cell: a small white square with a black edge
+static void r36sGraphChangedMark(QPainter &p, const QPointF &pt)
+{
+    p.setPen(QPen(Qt::black, 1));
+    p.setBrush(Qt::white);
+    p.drawRect(QRectF(pt.x() - 4.5, pt.y() - 4.5, 9, 9));
+    p.setBrush(Qt::NoBrush);
+}
 
 static const double R36S_GRAPH_AZ0 = -32.0, R36S_GRAPH_EL0 = 30.0;   // starting 3D view (degrees)
 static double r36sGraphAz = R36S_GRAPH_AZ0, r36sGraphEl = R36S_GRAPH_EL0;   // current 3D view
@@ -9115,6 +9164,12 @@ static QString r36sGraphNum(double v, double span)
 {
     int dec = span >= 100 ? 0 : span >= 10 ? 1 : span >= 1 ? 2 : 3;
     return QString::number(v, 'f', dec);
+    }
+ 
+// R36S: a map value as the table shows it (its decimals), else by the range like the scale
+static QString r36sGraphVal(const R36SGraph &g, double v, double span)
+{
+    return g.dec >= 0 ? QString::number(v, 'f', qMin(g.dec, 6)) : r36sGraphNum(v, span);
 }
 
 // Draw labels along a line of points, skipping any that would overlap the last one drawn
@@ -9255,6 +9310,9 @@ static void r36sGraphPaintLines(QPainter &p, const QRect &area, const R36SGraph 
             for (const QPointF &pt : line)
                 p.drawEllipse(pt, 2.0, 2.0);
         p.setBrush(Qt::NoBrush);
+            for (int i = 0; i < nAx; i++)                // R36S: changed cells (not sent back yet)
+            if (vsX ? r36sGraphChanged(g, s, i) : r36sGraphChanged(g, i, s))
+                r36sGraphChangedMark(p, line.at(i));
         if (legend)
         {
             // label at the right-most point in view
@@ -9409,10 +9467,14 @@ static void r36sGraphPaintSurface(QPainter &p, const QRect &area, const R36SGrap
 
     // every table point on screen (for B), and the axes along the floor (for the D-pad)
     r36sGraphVecCol = S(U(nx - 1), 0, 0) - S(U(0), 0, 0);
-    r36sGraphVecRow = S(0, V(ny - 1), 0) - S(0, V(0), 0);
+        r36sGraphVecRow = S(0, V(ny - 1), 0) - S(0, V(0), 0);
     for (int j = 0; j < ny; j++)
         for (int i = 0; i < nx; i++)
             r36sGraphSetPt(nx, i, j, S(U(i), V(j), W(g.z[j][i])));
+    for (int j = 0; j < ny; j++)                     // R36S: changed cells (not sent back yet)
+        for (int i = 0; i < nx; i++)
+            if (r36sGraphChanged(g, j, i))
+                r36sGraphChangedMark(p, S(U(i), V(j), W(g.z[j][i])));
 
     // crosshair: its row and column traced over the surface, a dashed line down to the floor
     QPolygonF rowLine, colLine;
@@ -9428,7 +9490,7 @@ static void r36sGraphPaintSurface(QPainter &p, const QRect &area, const R36SGrap
     p.setPen(QPen(Qt::black, 1, Qt::DashLine));
     p.drawLine(dot, S(U(cc), V(cr), 0));
     r36sGraphDot(p, dot);
-    QString tag = r36sGraphNum(g.z[cr][cc], hi - lo);
+    QString tag = r36sGraphVal(g, g.z[cr][cc], hi - lo);
     QRectF tagBox(dot + QPointF(9, -fm.height() - 6), QSizeF(fm.horizontalAdvance(tag) + 8, fm.height() + 2));
     p.setPen(Qt::black);
     p.setBrush(QColor(255, 255, 220));
@@ -9454,7 +9516,8 @@ static void r36sGraphPaintSurface(QPainter &p, const QRect &area, const R36SGrap
     p.setPen(pal.mid().color());
     QRect hint(area.x(), area.y(), area.width() - legendW - fm.horizontalAdvance(g.zName) - 8, fm.height() + 2);
     p.drawText(hint, Qt::AlignLeft | Qt::AlignVCenter,
-               fm.elidedText("A+stick: turn   D-pad: move   B: pick   L2/R2: zoom   Y: reset", Qt::ElideRight, hint.width()));
+               fm.elidedText(g.src ? "R2/L2: +/-   FN+A: send back   X: menu   A+stick: turn   R-stick: zoom"
+                                   : "A+stick: turn   D-pad: move   B: pick   R-stick: zoom   Y: reset", Qt::ElideRight, hint.width()));
 
     // colour legend on the right
     QRect bar(area.right() - legendW + 6, area.y() + fm.height() + 10, 12, area.height() - fm.height() * 2 - 24);
@@ -9489,7 +9552,9 @@ static void r36sGraphReadout(QPainter &p, const QRect &r, const R36SGraph &g, co
         parts << (g.xName.isEmpty() ? QString("X") : g.xName) + ": " + g.xText.value(r36sGraphCol, QString::number(r36sGraphCol + 1));
     if (rows > 1 || !g.yText.isEmpty())
         parts << (g.yName.isEmpty() ? QString("Y") : g.yName) + ": " + g.yText.value(r36sGraphRow, QString::number(r36sGraphRow + 1));
-    parts << (g.zName.isEmpty() ? QString("Value") : g.zName) + ": " + r36sGraphNum(v, hi - lo);
+    parts << (g.zName.isEmpty() ? QString("Value") : g.zName) + ": " + r36sGraphVal(g, v, hi - lo);
+    if (r36sGraphChanged(g, r36sGraphRow, r36sGraphCol))   // R36S: changed here, not sent back yet: value first
+        parts.prepend(parts.takeLast() + "  (was " + r36sGraphVal(g, g.z0.at(r36sGraphRow).at(r36sGraphCol), hi - lo) + ")");
     p.fillRect(r, pal.alternateBase());
     p.setPen(pal.mid().color());
     p.drawRect(r.adjusted(0, 0, -1, -1));
@@ -9499,7 +9564,7 @@ static void r36sGraphReadout(QPainter &p, const QRect &r, const R36SGraph &g, co
     p.setFont(bold);
     p.setPen(pal.text().color());
     QRect t = r.adjusted(6, 0, -6, 0);
-    p.drawText(t, Qt::AlignLeft | Qt::AlignVCenter, QFontMetrics(bold).elidedText(parts.join("     "), Qt::ElideRight, t.width()));
+    p.drawText(t, Qt::AlignLeft | Qt::AlignVCenter, QFontMetrics(bold).elidedText(parts.join("   "), Qt::ElideRight, t.width()));   // R36S: 3 spaces: room for "(was ...)"
     p.restore();
 }
 
@@ -9530,13 +9595,21 @@ static void r36sGraphPaint(QPainter &p, const QRect &r, const R36SGraph &g, cons
     static const char *what[] = { "", "  -  X axis", "  -  Y axis" };
     QRect head(r.x() + 6, r.y() + 2, r.width() - 12, fm.height() + 4);
     QString zoomText = r36sGraphZoom > 1.001 ? QString("Zoom %1x").arg(r36sGraphZoom, 0, 'f', 1) : QString();
-    int zoomW = zoomText.isEmpty() ? 0 : QFontMetrics(bold).horizontalAdvance(zoomText) + 12;
+    // R36S: a message for 4 s, otherwise how many cells are changed and not sent back yet
+    QString editText;
+    if (!r36sGraphNote.isEmpty() && r36sGraphNoteAge.isValid() && r36sGraphNoteAge.elapsed() < 4000)
+        editText = r36sGraphNote;
+    else if (int n = r36sGraphChangedCount(g))
+        editText = QString("%1 changed - FN+A: send back").arg(n);
+    if (!editText.isEmpty())
+        zoomText = zoomText.isEmpty() ? editText : editText + "   " + zoomText;
+    int zoomW = zoomText.isEmpty() ? 0 : qMin(QFontMetrics(bold).horizontalAdvance(zoomText) + 12, head.width() * 2 / 3);
     p.drawText(head.adjusted(0, 0, -zoomW, 0), Qt::AlignLeft | Qt::AlignVCenter,
                QFontMetrics(bold).elidedText(g.title + what[qBound(0, g.mode, 2)], Qt::ElideRight, head.width() - zoomW));
     if (zoomW)
     {
         p.setPen(pal.highlight().color());
-        p.drawText(head, Qt::AlignRight | Qt::AlignVCenter, zoomText);
+        p.drawText(head, Qt::AlignRight | Qt::AlignVCenter, QFontMetrics(bold).elidedText(zoomText, Qt::ElideRight, zoomW - 6));
     }
     p.setFont(f);
     QRect readout(r.x() + 4, r.bottom() - fm.height() - 7, r.width() - 8, fm.height() + 6);
@@ -9548,8 +9621,63 @@ static void r36sGraphPaint(QPainter &p, const QRect &r, const R36SGraph &g, cons
     r36sGraphReadout(p, readout, g, pal);
 }
 // ===== end R36S 2D / 3D graph =====
+
+static QPointer<QWidget> r36sGraphWidget;   // R36S: the graph page (set in r36sGraphViewCreate)
+ 
+// R36S: a short message in the graph's top line (4 s)
+static void r36sGraphSay(QWidget *w, const QString &text)
+{
+    r36sGraphNote = text;
+    r36sGraphNoteAge.restart();
+    if (w)
+    {
+        w->update();
+        QPointer<QWidget> keep(w);
+        QTimer::singleShot(4100, w, [keep]() { if (keep) keep->update(); });
+    }
+}
+ 
+// R36S: send the changed cells back to their map. ask = Yes / No first. The graph then holds the map
+// as it is now (z and z0 both), so nothing shows as changed. Returns false when nothing was written.
+static bool r36sGraphDoSendBack(QWidget *parent, bool ask)
+{
+    R36SGraph &g = r36sGraph;
+    int cols, rows;
+    r36sGraphDims(g, cols, rows);
+    QVector<int> index;
+    QVector<double> value, sent;
+    for (int r = 0; r < rows; r++)
+        for (int c = 0; c < cols; c++)
+            if (r36sGraphChanged(g, r, c))
+            {
+                index << r * cols + c;                  // the map data runs row by row
+                value << g.z.at(r).at(c);
+                sent << g.z0.at(r).at(c);
+            }
+    if (index.isEmpty())
+    {
+        r36sGraphSay(r36sGraphWidget, g.src ? "Nothing changed to send back" : "Only a map sent with Send To 2D/3D Graph can be changed");
+        return false;
+    }
+    QString msg;
+    QVector<double> all = r36sGraphSendBack(parent, ask, g.src, g.romId, g.map, index, value, sent, &msg);
+    bool written = !all.isEmpty();
+    if (written && all.size() == rows * cols)
+    {
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < cols; c++)
+                g.z[r][c] = all.at(r * cols + c);
+        g.z0 = g.z;
+    }
+    r36sGraphSay(r36sGraphWidget, msg);
+    return written;
+}
+ 
 // The graph page. A + stick (drag) turns the 3D view, the D-pad moves the crosshair,
-// B puts the crosshair under the pointer, R2 / L2 zoom, Y (Enter) resets the view and zoom.
+// B puts the crosshair under the pointer, the right stick (wheel) zooms, Y (Enter) resets the view and zoom.
+// R36S: R2 / L2 (Ctrl++ / Ctrl+-) and FN+R2 / FN+L2 (+ / -) step the crosshair cell, FN+A (S) sends
+// the changes back to the table, FN+Select (Ctrl+Z) puts the crosshair cell back, X (right-click) = menu.
+
 class R36SGraphBox : public QWidget
 {
 public:
@@ -9578,11 +9706,61 @@ protected:
         turn(-d.x() * 0.5, d.y() * 0.4);
     }
     void mouseReleaseEvent(QMouseEvent *) override { dragging = false; }
+// R36S: wheel / right stick = zoom (R2 / L2 now step the crosshair cell, like in the table)
+    void wheelEvent(QWheelEvent *e) override
+    {
+        if (r36sGraph.mode < 0)
+            return QWidget::wheelEvent(e);
+        wheelRest += e->angleDelta().y();
+        int notches = wheelRest / 120;          // one notch = 120 (the R36S right stick sends the same)
+        wheelRest -= notches * 120;
+        for (; notches > 0; notches--) zoom(true);
+        for (; notches < 0; notches++) zoom(false);
+        e->accept();
+    }
+    // R36S: X (right-click) = the graph's menu
+    void contextMenuEvent(QContextMenuEvent *e) override
+    {
+        if (r36sGraph.mode < 0)
+            return;
+        const int n = r36sGraphChangedCount(r36sGraph);
+        QMenu m(this);
+        QAction *send = m.addAction(QString("Send back to table (%1 changed)     FN+A / S").arg(n));
+        QAction *cell = m.addAction("Put this cell back     FN+Select / Ctrl+Z");
+        QAction *all = m.addAction("Discard all changes");
+        m.addSeparator();
+        QAction *reset = m.addAction("Starting view, no zoom     Y / Enter");
+        send->setEnabled(n > 0);
+        cell->setEnabled(r36sGraphChanged(r36sGraph, r36sGraphRow, r36sGraphCol));
+        all->setEnabled(n > 0);
+        QAction *a = m.exec(e->globalPos());
+        if (a == send)
+            r36sGraphDoSendBack(this, true);
+        else if (a == cell)
+            putCellBack();
+        else if (a == reset)
+            resetView();
+        else if (a == all &&
+                 QMessageBox::question(this, "Discard changes", QString("Put all %1 changed cell%2 back to the values sent?")
+                                       .arg(n).arg(n == 1 ? "" : "s"), QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes)
+        {
+            r36sGraph.z = r36sGraph.z0;
+            r36sGraphSay(this, "Changes discarded");
+        }
+        e->accept();
+    }
     void keyPressEvent(QKeyEvent *e) override
     {
         if (r36sGraph.mode < 0)
         {
             QWidget::keyPressEvent(e);
+            return;
+        }
+        
+        const bool ctrl = e->modifiers() & Qt::ControlModifier;
+        if (e->key() == Qt::Key_Z && ctrl)
+        {
+            putCellBack();                       // FN+Select: the crosshair cell back to its value when sent
             return;
         }
         switch (e->key())
@@ -9592,25 +9770,27 @@ protected:
         case Qt::Key_Up:     moveCross(0, -1); break;
         case Qt::Key_Down:   moveCross(0, 1);  break;
         case Qt::Key_Plus:
-        case Qt::Key_Equal:
-        case Qt::Key_PageUp:                     // R2: zoom in
-            r36sGraphZoom = qMin(R36S_GRAPH_ZOOM_MAX, r36sGraphZoom * R36S_GRAPH_ZOOM_STEP);
-            update();
+        case Qt::Key_Equal:                      // R2 = Ctrl++ fine, FN+R2 = + coarse (same as the table)
+            step(ctrl ? "fine_inc" : "coarse_inc");
             break;
-        case Qt::Key_Minus:
-        case Qt::Key_PageDown:                   // L2: zoom out
-            r36sGraphZoom = qMax(1.0, r36sGraphZoom / R36S_GRAPH_ZOOM_STEP);
-            update();
+        case Qt::Key_Minus:                      // L2 = Ctrl+- fine, FN+L2 = - coarse
+            step(ctrl ? "fine_dec" : "coarse_dec");
+            break;
+        case Qt::Key_S:                          // FN+A: send the changes back to the table
+            r36sGraphDoSendBack(this, true);
+            break;
+        case Qt::Key_PageUp:                     // PC: zoom in (also the wheel)
+            zoom(true);
+            break;
+        case Qt::Key_PageDown:                   // PC: zoom out
+            zoom(false);
             break;
         case Qt::Key_Escape:                     // B: crosshair to the point under the pointer
             pickAtPointer();
             break;
         case Qt::Key_Return:
         case Qt::Key_Enter:                      // Y: starting view, no zoom
-            r36sGraphAz = R36S_GRAPH_AZ0;
-            r36sGraphEl = R36S_GRAPH_EL0;
-            r36sGraphZoom = 1.0;
-            update();
+            resetView();
             break;
         default:
             QWidget::keyPressEvent(e);
@@ -9619,6 +9799,49 @@ protected:
 private:
     bool dragging = false;
     QPoint last;
+    int wheelRest = 0;
+    void zoom(bool in)
+    {
+        r36sGraphZoom = in ? qMin(R36S_GRAPH_ZOOM_MAX, r36sGraphZoom * R36S_GRAPH_ZOOM_STEP)
+                           : qMax(1.0, r36sGraphZoom / R36S_GRAPH_ZOOM_STEP);
+        update();
+    }
+    void resetView()
+    {
+        r36sGraphAz = R36S_GRAPH_AZ0;
+        r36sGraphEl = R36S_GRAPH_EL0;
+        r36sGraphZoom = 1.0;
+        update();
+    }
+    // R36S: one fine / coarse step of the crosshair cell (only in the graph's copy until sent back)
+    void step(const QString &action)
+    {
+        R36SGraph &g = r36sGraph;
+        if (!g.src)
+        {
+            r36sGraphSay(this, "Axis graph: send the map with Send To 2D/3D Graph to change it");
+            return;
+        }
+        r36sGraphCheckCross(g);                  // a new map that was not drawn yet: crosshair in it first
+        if (r36sGraphRow < 0 || r36sGraphRow >= g.z.size() || r36sGraphCol < 0 || r36sGraphCol >= g.z.at(r36sGraphRow).size())
+            return;
+        double &v = g.z[r36sGraphRow][r36sGraphCol];
+        QString why;
+        v = r36sGraphStepValue(g.src, g.romId, g.map, v, action, &why);
+        if (!why.isEmpty())
+            r36sGraphSay(this, why);
+        update();
+    }
+    // R36S: the crosshair cell back to its value when sent
+    void putCellBack()
+    {
+        R36SGraph &g = r36sGraph;
+        r36sGraphCheckCross(g);
+        if (!r36sGraphChanged(g, r36sGraphRow, r36sGraphCol))
+            return;
+        g.z[r36sGraphRow][r36sGraphCol] = g.z0.at(r36sGraphRow).at(r36sGraphCol);
+        update();
+    }
     void turn(double dAz, double dEl)
     {
         if (r36sGraph.mode != 0)
@@ -9701,6 +9924,7 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
 {
     R36SGraphBox *box = new R36SGraphBox(parent);   // the page takes the keys; L1 / R1 still switch
     r36sGraphView = box;
+    r36sGraphWidget = box;
     return box;
 }
 
@@ -10153,6 +10377,17 @@ void r36sCsvTableShow(const QString &title, const QString &xName, const QString 
     if (r36sCsvViewer)
         r36sCsvViewer->tableSent();
 }
+// R36S: called by Send To 2D/3D Graph just before r36sGraphShow: the map it came from, so the graph
+// can change its cells and send them back. Axis graphs don't call it (they can't be changed).
+void r36sGraphSource(const void *def, const QString &romId, int map, int dec)
+{
+    r36sGraphPending = R36SGraph();
+    r36sGraphPending.src = def;
+    r36sGraphPending.romId = romId;
+    r36sGraphPending.map = map;
+    r36sGraphPending.dec = dec;
+}
+ 
 void r36sGraphShow(int mode, const QString &title, const QString &file,
                    const QString &xName, const QString &yName, const QString &zName,
                    const QVector<double> &x, const QVector<double> &y,
@@ -10160,6 +10395,40 @@ void r36sGraphShow(int mode, const QString &title, const QString &file,
                    const QVector<QVector<double> > &z)
 {
     R36SGraph g;
+    // R36S: where this copy came from (only set for Send To 2D/3D Graph), used once
+    g.src = r36sGraphPending.src;
+    g.romId = r36sGraphPending.romId;
+    g.map = r36sGraphPending.map;
+    g.dec = r36sGraphPending.dec;
+    r36sGraphPending = R36SGraph();
+    QVector<QVector<double> > zNow = z;
+    // R36S: the graph still has changes not sent back: ask before this map replaces it
+    if (int n = r36sGraphChangedCount(r36sGraph))
+    {
+        QWidget *parent = QApplication::activeWindow();
+        QMessageBox box(QMessageBox::Question, "2D / 3D graph",
+                        QString("The graph has %1 changed cell%2 in %3 not sent back to the table.")
+                            .arg(n).arg(n == 1 ? "" : "s").arg(r36sGraph.title), QMessageBox::NoButton, parent);
+        QPushButton *sendBtn = box.addButton("Send back", QMessageBox::AcceptRole);
+        QPushButton *dropBtn = box.addButton("Discard", QMessageBox::DestructiveRole);
+        QPushButton *keepBtn = box.addButton("Cancel", QMessageBox::RejectRole);
+        box.setDefaultButton(sendBtn);
+        box.setEscapeButton(keepBtn);
+        box.exec();
+        if (box.clickedButton() == sendBtn)
+        {
+            const void *oldSrc = r36sGraph.src;
+            QString oldRom = r36sGraph.romId;
+            int oldMap = r36sGraph.map;
+            if (!r36sGraphDoSendBack(parent, false))
+                return;                         // not written (ROM or map window closed): keep the graph as it is
+            // the same map sent again: the copy was taken before the send back, so use the map as it is now
+            if (g.src && g.src == oldSrc && g.romId == oldRom && g.map == oldMap && r36sGraph.z.size() == zNow.size())
+                zNow = r36sGraph.z;
+        }
+        else if (box.clickedButton() != dropBtn)
+            return;                             // Cancel: keep the graph and its changes
+    }
     g.title = title;
     g.file = file;
     g.xName = xName;
@@ -10169,7 +10438,8 @@ void r36sGraphShow(int mode, const QString &title, const QString &file,
     g.y = y;
     g.xText = xText;
     g.yText = yText;
-    g.z = z;
+    g.z = zNow;
+    g.z0 = zNow;                                 // R36S: the values when sent (changed = differs from these)
     int nx = x.size(), ny = y.size();
     if (mode == 0)
         g.mode = (nx > 1 && ny > 1) ? 0 : (nx > 1 ? 1 : 2);   // one axis only: a single line
@@ -10267,7 +10537,12 @@ static QString r36sControlsHtml()
             { "Arrows",         "D-pad",               "Move the crosshair one cell" },
             { "Esc",            "B",                   "Crosshair to the point under the pointer (pointer showing)" },
             { "Drag",           "A + left stick",      "Turn the 3D view" },
-            { "+ / -",          "R2 / L2",             "Zoom in / out around the crosshair" },
+            { "Wheel or Page Up / Down", "Right stick", "Zoom in / out around the crosshair" },
+            { "Ctrl++ / Ctrl+-","R2 / L2",             "Fine step up / down of the crosshair cell only (same steps as the table). Changed cells get a white square" },
+            { "+ / -",          "FN + R2 / FN + L2",   "Coarse step up / down of the crosshair cell only" },
+            { "S",              "FN + A",              "Send the changed cells back to the map they came from (its window must be open). Ctrl+Z on the map undoes it" },
+            { "Ctrl+Z",         "FN + Select",         "Put the crosshair cell back to its value when sent" },
+            { "Right-click",    "X",                   "Menu: Send back, Put this cell back, Discard all changes, Starting view" },
             { "Enter",          "Y",                   "Starting view, no zoom" },
         } },
         { "Logger Setup > Math (formulas)", {

@@ -121,7 +121,11 @@ public:
 
     void delay(int n);
     void r36s_safe_quit();   // R36S: Logging off, CSV closed, disconnect, then quit (File > Quit on desktops 2-3)    
-
+    // R36S: 2D / 3D graph edits: step one value like the table, send changed cells back (menu_actions.cpp)
+    int r36s_graph_rom(const void *def, const QString &romId);
+    double r36s_graph_step(const void *def, const QString &romId, int map_number, double value, const QString &action, QString *why);
+    QVector<double> r36s_graph_send_back(QWidget *parent, bool ask, const void *def, const QString &romId, int map_number,
+                                         const QVector<int> &index, const QVector<double> &value, const QVector<double> &sent, QString *msg);
 private:
     enum {
         _LOG_E = 0,   // error

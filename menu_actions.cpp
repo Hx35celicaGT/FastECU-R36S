@@ -1945,6 +1945,7 @@ void r36sGraphShow(int mode, const QString &title, const QString &file,
                    const QVector<double> &x, const QVector<double> &y,
                    const QStringList &xText, const QStringList &yText,
                                       const QVector<QVector<double> > &z);
+                                      void r36sGraphSource(const void *def, const QString &romId, int map, int dec);   // R36S: the next r36sGraphShow can be edited
 void r36sCsvTableShow(const QString &title, const QString &xName, const QString &yName, const QString &zName,
                       const QVector<double> &x, const QVector<double> &y,
                       const QStringList &xText, const QStringList &yText, bool xNum, bool yNum,
@@ -2255,7 +2256,196 @@ void MainWindow::paste_table(QMdiSubWindow *subWindow)
     set_maptablewidget_items();
     emit LOG_I("Pasted table into " + def->NameList.at(map_number), true, true);
 }
-
+// ===== R36S: 2D / 3D graph edits (crosshair cell steps, Send back to table) =====
+// The graph holds a copy of the map (Send To 2D/3D Graph). Its step keys change only the crosshair
+// cell of that copy, with the same step sizes and limits as the table (inc_dec_value). S (FN+A) in
+// the graph writes the changed cells back into the map they came from with write_table_value (the
+// same as Paste Table), so one Ctrl+Z undoes it and the ROM change log sees it.
+static MainWindow *r36sGraphMain = nullptr;      // set when a map is sent to the graph
+ 
+// The open calibration the copy came from, or -1 when it was closed (same check as Undo)
+int MainWindow::r36s_graph_rom(const void *def, const QString &romId)
+{
+    for (int i = 0; i < ecuCalDefIndex && i < 100; i++)
+        if (ecuCalDef[i] && (const void *)ecuCalDef[i] == def && ecuCalDef[i]->RomId == romId)
+            return i;
+    return -1;
+}
+ 
+// One fine / coarse step of one map value, worked out like inc_dec_value() but without writing.
+// Returns the new value as the ROM will hold it; *why says why it did not move (limit, ROM closed).
+double MainWindow::r36s_graph_step(const void *def_ptr, const QString &romId, int map_number, double value,
+                                   const QString &action, QString *why)
+{
+    int rom_number = r36s_graph_rom(def_ptr, romId);
+    if (rom_number < 0)
+    {
+        if (why) *why = "The ROM this map came from is closed";
+        return value;
+    }
+    FileActions::EcuCalDefStructure *def = ecuCalDef[rom_number];
+    QString format = def->FormatList.value(map_number);
+    QString to_byte = def->ToByteList.value(map_number);
+    QString from_byte = def->FromByteList.value(map_number);
+    QString storagetype = def->StorageTypeList.value(map_number);
+    QString min_value = def->MinValueList.value(map_number);
+    QString max_value = def->MaxValueList.value(map_number);
+    double fine_step = def->FineIncList.value(map_number).toDouble();
+    double coarse_step = def->CoarseIncList.value(map_number).toDouble();
+    auto toRaw = [&](double v) {
+        return fileActions->calculate_value_from_expression(fileActions->parse_stringlist_from_expression_string(to_byte, QString::number(v, 'g', 12)));
+    };
+    auto fromRaw = [&](double r) {
+        return fileActions->calculate_value_from_expression(fileActions->parse_stringlist_from_expression_string(from_byte, QString::number(r, 'g', 12)));
+    };
+    const bool isFloat = storagetype == "float";
+ 
+    // Step sizes: the same rules as the table. Fine is never smaller than one shown digit;
+    // coarse no bigger than ~1 fine / stored step becomes 5 of them.
+    if (format.trimmed().contains('0'))
+    {
+        double unit = 1.0;
+        for (int d = 0; d < get_mapvalue_decimal_count(format); d++)
+            unit /= 10.0;
+        if (fine_step < unit)
+            fine_step = unit;
+    }
+    double raw_now = isFloat ? 0.0 : double(qRound64(toRaw(value)));
+    double stored_step = isFloat ? 0.0 : qAbs(fromRaw(raw_now + 1) - fromRaw(raw_now));
+    double base_step = qMax(fine_step, stored_step);
+    if (base_step > 0.0 && coarse_step <= 1.5 * base_step)
+        coarse_step = 5.0 * base_step;
+    const bool up = action.endsWith("_inc");
+    const double step = action.startsWith("coarse") ? coarse_step : fine_step;
+    if (step <= 0.0)
+    {
+        if (why) *why = "No step size for this map in the definition";
+        return value;
+    }
+ 
+    // what the storage type can hold (same as write_table_value)
+    double raw_min = 0, raw_max = 255;
+    if (storagetype == "uint16") raw_max = 65535;
+    else if (storagetype == "uint24") raw_max = 16777215;
+    else if (storagetype == "uint32") raw_max = 4294967295.0;
+    else if (storagetype == "int8")  { raw_min = -128; raw_max = 127; }
+    else if (storagetype == "int16") { raw_min = -32768; raw_max = 32767; }
+    else if (storagetype == "int24") { raw_min = -8388608; raw_max = 8388607; }
+    else if (storagetype == "int32") { raw_min = -2147483648.0; raw_max = 2147483647.0; }
+ 
+    // Step until the stored value really changes (a step smaller than the ROM can hold moves on to the next one)
+    double v = value;
+    for (int k = 0; k < 1000; k++)
+    {
+        v += up ? step : -step;
+        bool limit = false;
+        // min only stops a decrease, max only stops an increase (as in the table)
+        if (!up && min_value != " " && v < min_value.toDouble()) { v = min_value.toDouble(); limit = true; }
+        if (up && max_value != " " && v > max_value.toDouble())  { v = max_value.toDouble(); limit = true; }
+        if (isFloat)
+        {
+            if (limit && why) *why = up ? "At the maximum" : "At the minimum";
+            return fromRaw(double(float(toRaw(v))));
+        }
+        double raw = double(qRound64(toRaw(v)));
+        if (raw < raw_min || raw > raw_max)
+        {
+            if (why) *why = up ? "At the highest value the ROM can hold" : "At the lowest value the ROM can hold";
+            return value;
+        }
+        if (limit || raw != raw_now)
+        {
+            if (limit && raw == raw_now && why) *why = up ? "At the maximum" : "At the minimum";
+            return fromRaw(raw);
+        }
+    }
+    return value;
+}
+ 
+// Write the graph's changed cells into their map. index = place in the map data (row * columns + column),
+// value = the graph's value, sent = the value when it was sent (to see if the table changed it since).
+// ask = ask Yes / No first. Returns all the map's values after the write (the graph takes them),
+// empty when nothing was written. *msg says what happened.
+QVector<double> MainWindow::r36s_graph_send_back(QWidget *parent, bool ask, const void *def_ptr, const QString &romId,
+                                                 int map_number, const QVector<int> &index, const QVector<double> &value,
+                                                 const QVector<double> &sent, QString *msg)
+{
+    QVector<double> all;
+    int rom_number = r36s_graph_rom(def_ptr, romId);
+    if (rom_number < 0)
+    {
+        *msg = "Not sent: the ROM this map came from is closed";
+        return all;
+    }
+    FileActions::EcuCalDefStructure *def = ecuCalDef[rom_number];
+    QString name = def->NameList.value(map_number);
+    QMdiSubWindow *win = nullptr;
+    for (QMdiSubWindow *w : ui->mdiArea->subWindowList())
+    {
+        QStringList n = w->objectName().split(",");
+        if (n.size() > 1 && n.at(0).toInt() == rom_number && n.at(1).toInt() == map_number &&
+            w->findChild<QTableWidget*>(w->objectName()))
+            win = w;
+    }
+    if (!win)
+    {
+        *msg = "Not sent: open " + name + " again first (the changes stay in the graph)";
+        QMessageBox::information(parent, "Send back to table", "The map window " + name + " is closed.\n\n"
+                                 "Open it again, then send back. The changes stay in the graph.");
+        return all;
+    }
+ 
+    QStringList data = def->MapData.at(map_number).split(",");
+    int both = 0;
+    for (int k = 0; k < index.size(); k++)
+    {
+        double now = data.value(index.at(k)).toDouble();
+        if (qAbs(now - sent.value(k)) > 1e-6 * qMax(1.0, qAbs(now)))
+            both++;                                     // changed in the table too since it was sent
+    }
+    if (ask || both)
+    {
+        QString q = QString("Send %1 changed cell%2 back to\n%3 ?").arg(index.size()).arg(index.size() == 1 ? "" : "s").arg(name);
+        if (both)
+            q += QString("\n\n%1 of them %2 also changed in the table since it was sent.\n"
+                         "Yes = the graph's value replaces the table's.").arg(both).arg(both == 1 ? "was" : "were");
+        if (QMessageBox::question(parent, "Send back to table", q, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        {
+            *msg = "Not sent";
+            return all;
+        }
+    }
+ 
+    ui->mdiArea->setActiveSubWindow(win);               // Undo keeps this map window's name
+    for (int k = 0; k < index.size(); k++)
+        write_table_value(rom_number, map_number, 0, index.at(k), QString::number(value.at(k), 'g', 9), data);
+    def->MapData.replace(map_number, data.join(","));
+    set_maptablewidget_items();
+    for (const QString &s : data)
+        all << s.toDouble();
+    *msg = QString("Sent %1 cell%2 back to %3 (Ctrl+Z there undoes it)").arg(index.size()).arg(index.size() == 1 ? "" : "s").arg(name);
+    emit LOG_I("2D / 3D graph: " + *msg, true, true);
+    return all;
+}
+ 
+// Called from the graph (log_operations_ssm.cpp)
+double r36sGraphStepValue(const void *def, const QString &romId, int map, double value, const QString &action, QString *why)
+{
+    if (!r36sGraphMain)
+        return value;
+    return r36sGraphMain->r36s_graph_step(def, romId, map, value, action, why);
+}
+QVector<double> r36sGraphSendBack(QWidget *parent, bool ask, const void *def, const QString &romId, int map,
+                                  const QVector<int> &index, const QVector<double> &value, const QVector<double> &sent, QString *msg)
+{
+    if (!r36sGraphMain)
+    {
+        *msg = "Not sent";
+        return QVector<double>();
+    }
+    return r36sGraphMain->r36s_graph_send_back(parent, ask, def, romId, map, index, value, sent, msg);
+}
+// ===== end R36S 2D / 3D graph edits =====
 // Send this map to the 2D / 3D desktop. mode 0 = 2D/3D, 1 = X axis, 2 = Y axis
 void MainWindow::send_table_to_graph(QMdiSubWindow *subWindow, int mode)
 {
@@ -2348,6 +2538,9 @@ void MainWindow::send_table_to_graph(QMdiSubWindow *subWindow, int mode)
                          get_mapvalue_decimal_count(def->FormatList.value(map_number)));
         return;
     }
+    r36sGraphMain = this;                    // R36S: the graph can change this map's cells and send them back
+    QString format = def->FormatList.value(map_number).trimmed();
+    r36sGraphSource(def, def->RomId, map_number, format.isEmpty() ? -1 : get_mapvalue_decimal_count(format));
     r36sGraphShow(0, def->NameList.at(map_number), def->FileName, xName, yName, zName, x, y, xText, yText, z);
 }
 // ===== end map window title-bar menu =====
