@@ -854,82 +854,6 @@ void MainWindow::copy_value()
         }
     }
 }
-
-void MainWindow::paste_value()
-{
-    union map_data{
-        int8_t sbyte_value[4];
-        int16_t sword_value[2];
-        int32_t sdword_value;
-        uint8_t byte_value[4];
-        uint16_t word_value[2];
-        uint32_t dword_value;
-        float float_value;
-    } map_data_value;
-
-    bool bStatus = false;
-
-    int rom_number = 0;
-    int map_number = 0;
-
-    QMdiSubWindow* w = ui->mdiArea->activeSubWindow();
-    if (w)
-    {
-        QStringList mapWindowString = w->objectName().split(",");
-        rom_number = mapWindowString.at(0).toInt();
-        map_number = mapWindowString.at(1).toInt();
-
-        QTableWidget* mapTableWidget = w->findChild<QTableWidget*>(w->objectName());
-        if (mapTableWidget)
-        {
-            if (!mapTableWidget->selectedRanges().isEmpty())
-            {
-                QStringList mapDataCellText = ecuCalDef[rom_number]->MapData.at(map_number).split(",");
-                QString pasteString = QApplication::clipboard()->text();
-                QStringList rows = pasteString.split('\n');
-                //QString mapFormat = ecuCalDef[mapRomNumber]->FormatList[mapNumber];
-                QString map_value_storagetype = ecuCalDef[rom_number]->StorageTypeList[map_number];
-                QString map_value_to_byte = ecuCalDef[rom_number]->ToByteList[map_number];
-                QString map_value_endian = ecuCalDef[rom_number]->EndianList[map_number];
-                uint32_t map_data_address = ecuCalDef[rom_number]->AddressList[map_number].toUInt(&bStatus, 16);
-                int map_x_size = ecuCalDef[rom_number]->XSizeList[map_number].toInt();
-                int map_y_size = ecuCalDef[rom_number]->YSizeList[map_number].toInt();
-
-                if (!mapTableWidget->selectedRanges().isEmpty()){
-                    QList<QTableWidgetSelectionRange> selected_range = mapTableWidget->selectedRanges();
-                    int firstCol = selected_range.begin()->leftColumn() - 1;
-                    int firstRow = selected_range.begin()->topRow() - 1;
-
-                    int numRows = rows.count();
-                    int numColumns = rows.first().count('\t') + 1;
-
-                    for (int j = 0; j < numRows; ++j) {
-                        QStringList columns = rows[j].split('\t');
-                        for (int i = 0; i < numColumns; ++i) {
-                            if ((j + firstRow) < map_y_size && (i + firstCol) < map_x_size)
-                            {
-                                uint16_t map_value_index = (j + firstRow) * map_x_size + firstCol + i;
-                                mapDataCellText.replace((j + firstRow) * map_x_size + (i + firstCol), columns[i]);
-                                QString rom_data_value = QString::number(fileActions->calculate_value_from_expression(fileActions->parse_stringlist_from_expression_string(map_value_to_byte, mapDataCellText.at((j + firstRow) * map_x_size + (i + firstCol)))));
-                                map_data_value.dword_value = rom_data_value.toUInt();
-                                if (map_value_storagetype == "float")
-                                    map_data_value.dword_value = (uint32_t)(qRound(map_data_value.float_value));
-                                else
-                                    rom_data_value = QString::number(qRound(rom_data_value.toFloat()));
-
-                                map_data_value.float_value = rom_value_for_write(map_value_storagetype, rom_data_value);
-                                set_rom_data_value(rom_number, map_data_address, map_value_index, map_value_storagetype, map_value_endian, map_data_value.float_value);
-                            }
-                        }
-                    }
-                    ecuCalDef[rom_number]->MapData.replace(map_number, mapDataCellText.join(","));
-                    set_maptablewidget_items();
-                }
-            }
-        }
-    }
-}
-
 int MainWindow::connect_to_ecu()
 {
     ecuid.clear();
@@ -2446,6 +2370,87 @@ QVector<double> r36sGraphSendBack(QWidget *parent, bool ask, const void *def, co
     return r36sGraphMain->r36s_graph_send_back(parent, ask, def, romId, map, index, value, sent, msg);
 }
 // ===== end R36S 2D / 3D graph edits =====
+// R36S: Ctrl+V into the selected map cells (replaces the original paste_value, 2026-12-01).
+// The original took the selected cell minus 1 for both the row and the column, as if every map had
+// a header row AND a header column. On a one-row map (fuel flow / MAF scaling style), a one-column
+// map, a single-value map or a header cell the cell number went below 0 -> crash. It also crashed
+// when a copied row had fewer cells than the first, and the new line at the end of a spreadsheet
+// copy wrote 0 into the cell below. Now it uses the same layout, clipboard reading and value
+// writing (min / max limits, storage type) as Paste Table. One copied value with several cells
+// selected goes into all of them, like a spreadsheet.
+void MainWindow::paste_value()
+{
+    QMdiSubWindow *w = ui->mdiArea->activeSubWindow();
+    if (!w)
+        return;
+    QStringList name = w->objectName().split(",");
+    if (name.count() < 2)
+        return;
+    int rom_number = name.at(0).toInt();
+    int map_number = name.at(1).toInt();
+    FileActions::EcuCalDefStructure *def = ecuCalDef[rom_number];
+    QTableWidget *table = w->findChild<QTableWidget*>(w->objectName());
+    if (!def || !table || table->selectedRanges().isEmpty())
+        return;
+    QString type = def->TypeList.at(map_number);
+    if (type != "1D" && type != "2D" && type != "3D")
+        return;                                         // switches / selectables: nothing to paste into
+ 
+    MapTableLayout l = mapTableLayout(def, map_number);
+    if (type == "1D")
+    {
+        l.xs = 1; l.ys = 1; l.xOff = 0; l.yOff = 0;     // one cell at 0,0 (same as the redraw)
+    }
+    QList<QStringList> rows = parseTableText(QApplication::clipboard()->text());
+    if (rows.isEmpty() || l.xs < 1 || l.ys < 1)
+        return;
+ 
+    // first data cell of the selection (a header cell counts as the data cell next to it)
+    QTableWidgetSelectionRange sel = table->selectedRanges().first();
+    int col0 = qBound(0, sel.leftColumn() - l.xOff, l.xs - 1);
+    int row0 = qBound(0, sel.topRow() - l.yOff, l.ys - 1);
+ 
+    QStringList data = def->MapData.at(map_number).split(",");
+    int written = 0;
+    if (rows.count() == 1 && rows.first().count() == 1)
+    {
+        // one value: every selected data cell
+        QString value = rows.first().first();
+        for (const QTableWidgetSelectionRange &r : table->selectedRanges())
+            for (int ty = r.topRow(); ty <= r.bottomRow(); ty++)
+                for (int tx = r.leftColumn(); tx <= r.rightColumn(); tx++)
+                {
+                    int x = tx - l.xOff, y = ty - l.yOff;
+                    if (x < 0 || y < 0 || x >= l.xs || y >= l.ys)
+                        continue;
+                    if (write_table_value(rom_number, map_number, 0, y * l.xs + x, value, data))
+                        written++;
+                }
+        if (written == 0 && write_table_value(rom_number, map_number, 0, row0 * l.xs + col0, value, data))
+            written++;                                  // only header cells were selected
+    }
+    else
+    {
+        // a block: from the first selected cell, the part that fits in the map
+        for (int j = 0; j < rows.count(); j++)
+            for (int i = 0; i < rows.at(j).count(); i++)
+            {
+                int x = col0 + i, y = row0 + j;
+                if (x >= l.xs || y >= l.ys)
+                    continue;
+                if (write_table_value(rom_number, map_number, 0, y * l.xs + x, rows.at(j).at(i), data))
+                    written++;
+            }
+    }
+    if (written == 0)
+    {
+        statusBar()->showMessage("Paste: nothing pasted (the copied text is not a number)", 3000);
+        return;
+    }
+    def->MapData.replace(map_number, data.join(","));
+    ui->mdiArea->setActiveSubWindow(w);
+    set_maptablewidget_items();
+}
 // Send this map to the 2D / 3D desktop. mode 0 = 2D/3D, 1 = X axis, 2 = Y axis
 void MainWindow::send_table_to_graph(QMdiSubWindow *subWindow, int mode)
 {

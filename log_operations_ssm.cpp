@@ -5201,11 +5201,13 @@ QString r36sSaveCalibrationName(QWidget *parent, const QString &dir, const QStri
 }
 // ===== end R36S Save calibration as =====
  
-// ===== R36S: ROM change log (Save calibration as) =====
+// ===== R36S: ROM change log (Save calibration as, and plain Save) =====
 // After Save calibration as, the new ROM (V2) is compared with the file it came from (V1: the ROM
 // as opened, or as last saved), table by table with the definition. Comparing the two files (not
 // tracking edits) also catches pasted tables, interpolation and undo. Only READS the ROM data.
 //   <new ROM name>_changes.txt next to the new ROM, and a line in the car's notes (about.txt).
+// A plain Save over V2 compares it with V1 again (V1's name is in the "From:" line of V2's
+// change log), so the log and the notes entry always show everything since V1.
 #include <QSaveFile>
 #include <algorithm>
  
@@ -5677,11 +5679,12 @@ static QString r36sRomChangeText(const FileActions::EcuCalDefStructure *def, con
     return out.join("\n") + "\n";
 }
  
-// Called by MainWindow::save_calibration_file_as() after the new file is written.
-// oldPath / oldRom = the file it came from (read before saving); beforeChecksum = the ROM data
-// before the checksum correction; def->FullRomData = what was written.
-void r36sRomChangeLog(QWidget *parent, const FileActions::EcuCalDefStructure *def, const QString &oldPath,
-                      const QByteArray &oldRom, const QByteArray &beforeChecksum, const QString &newPath)
+// oldPath / oldRom = the file it came from; beforeChecksum = the ROM data before the checksum
+// correction; def->FullRomData = what was written. resave = a plain Save over a ROM that already
+// has a change log: its lines are replaced, and the status bar says so (no message window).
+static void r36sRomChangeLogWrite(QWidget *parent, const FileActions::EcuCalDefStructure *def, const QString &oldPath,
+                                  const QByteArray &oldRom, const QByteArray &beforeChecksum, const QString &newPath,
+                                  bool resave)
 {
     if (!def || oldRom.isEmpty() || QFileInfo(newPath).size() != def->FullRomData.size())
         return;                                // nothing to compare with, or the save didn't happen
@@ -5763,8 +5766,11 @@ void r36sRomChangeLog(QWidget *parent, const FileActions::EcuCalDefStructure *de
         QStringList lines = notes.split('\n');
         int at = -1;
         for (int k = 0; k < lines.size(); k++)
-            if (lines.at(k).contains(nf.fileName()))
-                at = k;                        // Tune Manager already made its heading
+            if (lines.at(k).trimmed().startsWith("--") && lines.at(k).contains(nf.fileName()))
+            {
+                at = k;                        // this ROM's heading (Tune Manager's, or from an earlier save)
+                break;
+            }
         if (at < 0)
         {
             int log = -1;
@@ -5782,7 +5788,28 @@ void r36sRomChangeLog(QWidget *parent, const FileActions::EcuCalDefStructure *de
             lines.insert(log + 1, "-- " + (vNew.isEmpty() ? QString() : "V" + vNew + "  ") + nf.fileName() + " --");
             at = log + 1;
         }
-        for (int k = 0; k < noteLines.size(); k++)   // indented under the heading (the blank line stays blank)
+        // An earlier save already wrote this ROM's lines: replace them (from under the heading down to
+        // its "see <name>_changes.txt" line). The "Note:" line, what you typed and the blank line stay.
+        int see = -1;
+        for (int k = at + 1; k < lines.size(); k++)
+        {
+            const QString t = lines.at(k).trimmed();
+            if (t.startsWith("--") || t.startsWith("=="))
+                break;                         // the next entry
+            if (t == "see " + logName)
+            {
+                see = k;
+                break;
+            }
+        }
+        int add = noteLines.size();
+        if (see > at)
+        {
+            for (int k = see; k > at; k--)
+                lines.removeAt(k);
+            add -= 2;                          // keep the old "Note: ..." line and the blank line
+        }
+        for (int k = 0; k < add; k++)   // indented under the heading (the blank line stays blank)
             lines.insert(at + 1 + k, noteLines.at(k).isEmpty() ? QString() : "   " + noteLines.at(k));
         QSaveFile out(notesPath);
         if (out.open(QIODevice::WriteOnly | QIODevice::Text))
@@ -5791,13 +5818,70 @@ void r36sRomChangeLog(QWidget *parent, const FileActions::EcuCalDefStructure *de
             noted = out.commit();
         }
     }
- 
+    if (resave)
+    {
+        if (QMainWindow *mw = qobject_cast<QMainWindow *>(parent))
+            mw->statusBar()->showMessage("Saved. Change log: " + summary +
+                                         (wrote ? QString() : "  (could not write " + logName + ")"), 8000);
+        return;
+    }
     QString msg = "Saved " + nf.fileName() + "\n\n" + summary + "\ndetails: " + logName;
     if (!wrote)
         msg += "\n\nCould not write " + logName;
     else if (noted)
         msg += "\n\nIn the car's notes too: type the why after \"Note:\" (Tune Manager > Notes).";
     QMessageBox::information(parent, "Save calibration as", msg + "\n\nY (Enter) = OK");
+}
+
+// Called by MainWindow::save_calibration_file_as() after the new file is written.
+void r36sRomChangeLog(QWidget *parent, const FileActions::EcuCalDefStructure *def, const QString &oldPath,
+                      const QByteArray &oldRom, const QByteArray &beforeChecksum, const QString &newPath)
+{
+    r36sRomChangeLogWrite(parent, def, oldPath, oldRom, beforeChecksum, newPath, false);
+}
+
+// Called by MainWindow::save_calibration_file() after a plain Save over path. If that ROM has a
+// change log (it was made with Save calibration as), compare it again with the file in the log's
+// "From:" line (in the same folder), so the log and the notes entry show everything since then.
+// No change log yet: nothing happens (as before).
+void r36sRomChangeLogResave(QWidget *parent, const FileActions::EcuCalDefStructure *def,
+                            const QByteArray &beforeChecksum, const QString &path)
+{
+    if (!def || path.isEmpty())
+        return;
+    const QFileInfo nf(path);
+    QFile log(nf.absolutePath() + "/" + nf.completeBaseName() + "_changes.txt");
+    if (!log.open(QIODevice::ReadOnly | QIODevice::Text))
+        return;
+    QString from;
+    while (!log.atEnd())
+    {
+        const QString line = QString::fromUtf8(log.readLine()).trimmed();
+        if (line.startsWith("From:"))
+        {
+            from = line.mid(5).trimmed();
+            int cut = from.indexOf("   (");     // "   (the file the ROM was opened from ...)"
+            if (cut >= 0)
+                from = from.left(cut).trimmed();
+            break;
+        }
+        if (line.isEmpty())
+            break;                             // end of the header
+    }
+    log.close();
+    QMainWindow *mw = qobject_cast<QMainWindow *>(parent);
+    if (from.isEmpty() || from == nf.fileName())
+        return;
+    const QString oldPath = nf.absolutePath() + "/" + from;
+    QFile old(oldPath);
+    if (!old.open(QIODevice::ReadOnly))
+    {
+        if (mw)
+            mw->statusBar()->showMessage("Saved. Change log NOT updated: " + from + " is not in this folder any more", 8000);
+        return;
+    }
+    const QByteArray oldRom = old.readAll();
+    r36sRomChangeLogWrite(parent, def, oldPath, oldRom, beforeChecksum, path, true);
 }
 // ===== end R36S ROM change log =====
 

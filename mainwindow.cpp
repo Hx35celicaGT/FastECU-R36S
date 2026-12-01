@@ -16,7 +16,8 @@
 #include <algorithm>
 
 QString r36sUndoRestore(FileActions::EcuCalDefStructure **defs, int count);   // R36S (menu_actions.cpp)
-
+void r36sRomChangeLogResave(QWidget *parent, const FileActions::EcuCalDefStructure *def,
+                            const QByteArray &beforeChecksum, const QString &path);   // R36S (log_operations_ssm.cpp)
 // ===== R36S: bottom log boxes in a resizable grid =====
 // The boxes live in a grid inside logBoxWidget. When you drag the area taller,
 // the boxes re-flow into more rows (fewer per row), so each box gets bigger,
@@ -1788,7 +1789,10 @@ void MainWindow::save_calibration_file()
     ecuCalDef[rom_number] = fileActions->checksum_correction(ecuCalDef[rom_number]);
 
     if (ecuCalDef[rom_number] != NULL)
+    {
         fileActions->save_subaru_rom_file(ecuCalDef[rom_number], ecuCalDef[rom_number]->FullFileName);
+        r36sRomChangeLogResave(this, ecuCalDef[rom_number], fullRomDataTmp, ecuCalDef[rom_number]->FullFileName);   // R36S: keep <name>_changes.txt + car notes up to date
+    }
 
     emit LOG_D("ecuCalDef->FileName: " + ecuCalDef[rom_number]->FileName, true, true);
     emit LOG_D("ecuCalDef->FullFileName: " + ecuCalDef[rom_number]->FullFileName, true, true);
