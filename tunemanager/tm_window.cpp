@@ -254,17 +254,8 @@ TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
     connect(transferBtn, &QPushButton::clicked, this, [this]() { dataTransfer(); });
 
     resize(780, 480);
-    // Start: every owner folded. The active car is picked, or its owner's line ("▸ Victor (3)  ▶")
-    const QString act = core->activeCar();
-    if (TmCore::ownerOf(act).isEmpty())
-        refresh(act);
-    else
-    {
-        refresh(QString());
-        for (int r = 0; r < carList->count(); r++)
-            if (carList->item(r)->data(TM_OWNER_ROLE).toString() == TmCore::ownerOf(act))
-                carList->setCurrentRow(r);
-    }
+     // Start: the active car's owner is open and the active car is picked; every other owner folded
+    refresh(core->activeCar());
 }
 
 QString TmWindow::selectedCar() const

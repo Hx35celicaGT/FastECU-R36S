@@ -1925,7 +1925,7 @@ static void r36sBoxStyle(QFrame *box, bool warn)
     if (box->property("r36s_warn").isValid() && box->property("r36s_warn").toBool() == warn)
         return;   // unchanged: don't restyle every update
     box->setProperty("r36s_warn", warn);
-    box->setStyleSheet("QFrame#" + box->objectName() + "{border:1px solid black;border-radius:5px;" +
+    box->setStyleSheet("QFrame#" + box->objectName() + "{border:1px solid palette(window-text);border-radius:5px;" +
                        (warn ? "background-color:#ff3030;" : "") + "}");
 }
 
@@ -1961,7 +1961,7 @@ static QWidget *r36sPanel(QWidget *area)
         title->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
         value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         minmax->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        minmax->setStyleSheet("color: black;");
+        // R36S: min / max use the theme's text colour (no fixed black: unreadable in Dark)
         value->setTextFormat(Qt::RichText);
         for (QLabel *l : {title, value, minmax})
             l->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -2026,7 +2026,7 @@ void r36sPanelUpdate(QWidget *area, FileActions::LogValuesStructure *lv)
         int upx = value->property("r36s_unit_px").toInt();
         if (upx <= 0) upx = 10;
         value->setText(lv->log_value.at(j) + " <span style=\"font-size:" + QString::number(upx) +
-                       "px; color:black;\">" + r36sUnit(lv, j).toHtmlEscaped() + "</span>");
+                       "px;\">" + r36sUnit(lv, j).toHtmlEscaped() + "</span>");
         QHash<int, QPair<double, double> >::const_iterator it = r36sMinMax.constFind(j);
         if (it != r36sMinMax.constEnd())
         {
@@ -4509,7 +4509,7 @@ private:
             if (sel)         style = "background-color: #2f7fd0; color: white; border-radius: 4px;";
             else if (k == 0) style = "color: #2f7fd0;";
             else if (empty)  style = "color: #b0b0b0;";
-            else             style = "color: black;";
+            else             style = "color: palette(text);";
             cell[1][k]->setStyleSheet("QLabel { " + style + " }");
         }
     }
@@ -4862,7 +4862,6 @@ static QStringList r36sCsvDisplayNames()
 static const int R36S_CSV_COLORS = 6;
 // R36S: dotted line steps, as a part of the window. D-pad = window / 100, FN + D-pad = window / 10.
 static const int R36S_CSV_STEP_DIV = 100;
-static const int R36S_CSV_FAST_DIV = 10;
 static QColor r36sCsvColor(int c)
 {
     static const char *col[R36S_CSV_COLORS] = { "#1f6fd1", "#d1495b", "#2a9d4b", "#e07b00", "#7b4fc9", "#0f8b8d" };
@@ -7810,7 +7809,9 @@ protected:
         else if (key == Qt::Key_Down)             stepSel(1);
         else if (fastLeft || fastRight || key == Qt::Key_Left || key == Qt::Key_Right)
         {
-            int step = qMax(1, win / ((fastLeft || fastRight) ? R36S_CSV_FAST_DIV : R36S_CSV_STEP_DIV));
+            // R36S: D-pad / arrows = exactly 1 row at any zoom (see every logged point);
+            // FN / Shift = 1/100 of the window (the old D-pad step) to get across a log fast.
+            int step = (fastLeft || fastRight) ? qMax(1, win / R36S_CSV_STEP_DIV) : 1;
             moveMarker((fastLeft || key == Qt::Key_Left) ? -step : step);
         }
         else if (enter)                           openPicker();
