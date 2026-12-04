@@ -1928,7 +1928,78 @@ static void r36sBoxStyle(QFrame *box, bool warn)
     box->setStyleSheet("QFrame#" + box->objectName() + "{border:1px solid palette(window-text);border-radius:5px;" +
                        (warn ? "background-color:#ff3030;" : "") + "}");
 }
-
+// ===== R36S: warning alarm sound =====
+// R36S: a box turning red also sounds an alarm, so a warning is heard while driving.
+// The sound is FastECU-Files/warning_alarm.wav. FastECU makes a two-tone beep there the first
+// time; put your own .wav in its place (same name) to use a different sound.
+// It plays with aplay (ALSA), on the R36S and the PC: no Qt Multimedia needed.
+#include <QProcess>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QDataStream>
+#include <QtMath>
+static const int R36S_ALARM_REPEAT_MS = 2000;   // R36S: while a box stays red, sound again every 2 s
+ 
+// R36S: the alarm file; made the first time (two short beeps, 0.6 s)
+static QString r36sAlarmFile()
+{
+    const QString path = R36S_FILES_DIR + "warning_alarm.wav";
+    if (QFile::exists(path))
+        return path;
+    const int rate = 22050;
+    QByteArray pcm;
+    auto tone = [&pcm, rate](double hz, double sec) {
+        const int n = int(rate * sec), fade = rate / 200;   // 5 ms fade in / out: no clicks
+        for (int k = 0; k < n; k++)
+        {
+            double env = qMin(1.0, qMin(k, n - 1 - k) / double(fade));
+            qint16 v = qint16(0.7 * 32767 * env * qSin(2 * M_PI * hz * k / rate));
+            pcm.append(char(v & 0xff));
+            pcm.append(char((v >> 8) & 0xff));
+        }
+    };
+    auto gap = [&pcm, rate](double sec) { pcm.append(QByteArray(int(rate * sec) * 2, '\0')); };
+    tone(988, 0.15); gap(0.07); tone(1319, 0.15); gap(0.07); tone(988, 0.15);
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly))
+        return QString();
+    QDataStream ds(&f);
+    ds.setByteOrder(QDataStream::LittleEndian);
+    ds.writeRawData("RIFF", 4); ds << quint32(36 + pcm.size()); ds.writeRawData("WAVE", 4);
+    ds.writeRawData("fmt ", 4); ds << quint32(16) << quint16(1) << quint16(1) << quint32(rate)
+                                   << quint32(rate * 2) << quint16(2) << quint16(16);
+    ds.writeRawData("data", 4); ds << quint32(pcm.size());
+    ds.writeRawData(pcm.constData(), pcm.size());
+    return path;
+}
+ 
+// R36S: play the alarm, unless it is still playing
+static void r36sAlarmPlay()
+{
+    static QProcess *player = nullptr;
+    if (!player)
+        player = new QProcess;
+    if (player->state() != QProcess::NotRunning)
+        return;
+    const QString file = r36sAlarmFile();
+    if (!file.isEmpty())
+        player->start("aplay", QStringList() << "-q" << file);
+}
+ 
+// R36S: red box + alarm. Sounds as soon as a box turns red, then every 2 s while any box is red.
+static void r36sBoxAlarm(QFrame *box, bool warn)
+{
+    static QElapsedTimer last;
+    r36sBoxStyle(box, warn);
+    const bool was = box->property("r36sRed").toBool();
+    box->setProperty("r36sRed", warn);
+    if (warn && (!was || !last.isValid() || last.elapsed() >= R36S_ALARM_REPEAT_MS))
+    {
+        r36sAlarmPlay();
+        last.restart();
+    }
+}
+// ===== end R36S warning alarm sound =====
 static QWidget *r36sPanel(QWidget *area)
 {
     QWidget *panel = area->findChild<QWidget*>("r36sPanel");
@@ -2021,7 +2092,7 @@ void r36sPanelUpdate(QWidget *area, FileActions::LogValuesStructure *lv)
         if (!box) continue;
         int j = box->property("r36s_index").toInt();
         if (j < 0 || j >= lv->log_value.length()) continue;
-        r36sBoxStyle(box, r36sWarnActive(lv, j));   // R36S: red while past its warning limit
+        r36sBoxAlarm(box, r36sWarnActive(lv, j));   // R36S: red + alarm sound while past its warning limit
         QLabel *value = box->findChild<QLabel*>("r36sValue");
         int upx = value->property("r36s_unit_px").toInt();
         if (upx <= 0) upx = 10;
