@@ -829,11 +829,13 @@ QString TmCore::filesDirForLaunch(QString *note)
 
 // ---------------------------------------------------------------- Send zip / Receive zip
 
-// Top-level parts of a car folder that never go in the zip
+/// Top-level parts of a car folder that never go in the zip
+// (History/ = the PC's archive of old ROMs and logs, kept on each side)
 static bool tmZipSkipped(const QString &rel)
 {
     const QString top = rel.section('/', 0, 0);
     return top == "definitions" || top == "export" || top == "import" || top == "pc_windows.txt"
+        || top.compare("History", Qt::CaseInsensitive) == 0
         || top.startsWith(".");
 }
 
@@ -1011,12 +1013,21 @@ bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes,
     // and never a device report (only there if someone zipped a car folder with one in it)
     for (const char *sub : { "definitions", "export", "import", "R36S-report" })
         QDir(tmp + "/" + sub).removeRecursively();
+    // ... nor a History/ (older zips may have one): the car's own History/ is kept below
+    for (const QString &d : QDir(tmp).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+        if (d.compare("History", Qt::CaseInsensitive) == 0)
+            QDir(tmp + "/" + d).removeRecursively();
     const QString dir = carDir(car);
     const bool existed = QFileInfo::exists(dir);
     if (existed)
     {
-        // Kept from the car as it is: its own definitions, its export/ and import/ folders
-        for (const char *sub : { "definitions", "export", "import" })
+        // Kept from the car as it is: its own definitions, its export/ and import/ folders,
+        // and its History/ (old ROMs and logs, any case: History, history ...)
+        QStringList keep = { "definitions", "export", "import" };
+        for (const QString &d : QDir(dir).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+            if (d.compare("History", Qt::CaseInsensitive) == 0)
+                keep << d;
+        for (const QString &sub : keep)
             if (QFileInfo::exists(dir + "/" + sub) && !QFile::rename(dir + "/" + sub, tmp + "/" + sub))
             {
                 if (err) *err = QString("Could not move %1/%2").arg(dir, sub);

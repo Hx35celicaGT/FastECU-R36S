@@ -1938,7 +1938,7 @@ static void r36sBoxStyle(QFrame *box, bool warn)
 #include <QFile>
 #include <QDataStream>
 #include <QtMath>
-static const int R36S_ALARM_REPEAT_MS = 2000;   // R36S: while a box stays red, sound again every 2 s
+static const int R36S_ALARM_REPEAT_MS = 1000;   // R36S: while a box stays red, sound again every 1 s
  
 // R36S: the alarm file; made the first time (two short beeps, 0.6 s)
 static QString r36sAlarmFile()
