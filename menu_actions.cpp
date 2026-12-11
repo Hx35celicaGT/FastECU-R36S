@@ -885,9 +885,30 @@ int MainWindow::connect_to_ecu()
     }
     return STATUS_SUCCESS;
 }
-
 void MainWindow::disconnect_from_ecu()
 {
+    // R36S: Disconnect pressed while a log read is waiting for the Tactrix. That read runs the
+    // event loop, so the click arrives inside it; closing the interface now deletes the J2534
+    // object under the read -> crash (gdb: J2534::read_serial_data from read_log_serial_data).
+    // Only ask here; read_log_serial_data() disconnects as soon as its read is done.
+    if (logparams_read_active)
+    {
+        r36sDisconnectRequested = true;
+        qDebug() << "Disconnect requested, waiting for the current log read";
+        return;
+    }
+    // R36S: safe disconnect. While Logging runs, the ECU sends continuously (SSM A8 01) and the
+    // poll timer keeps reading. Stop Logging first, the normal "Stop datalog" path: CSV closed,
+    // the stop read (A8 00) sent, poll timer off, 6 boxes hidden. Then close the interface.
+    // Without it the ECU kept streaming and the next Connect read a logging reply as the init
+    // (ECU ID 3F8000..), and the poll timer could fire while the interface was being replaced.
+    if (logging_state && logparams_poll_timer->isActive())
+    {
+        set_realtime_state(false);
+        toggle_realtime();
+        delay(300);
+    }
+    logparams_poll_timer->stop();
     qDebug() << "Disconnecting...";
     ecuid.clear();
     ecu_init_complete = false;

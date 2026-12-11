@@ -1937,13 +1937,22 @@ static void r36sBoxStyle(QFrame *box, bool warn)
 #include <QElapsedTimer>
 #include <QFile>
 #include <QDataStream>
+#include <QDir>
 #include <QtMath>
 static const int R36S_ALARM_REPEAT_MS = 1000;   // R36S: while a box stays red, sound again every 1 s
  
 // R36S: the alarm file; made the first time (two short beeps, 0.6 s)
 static QString r36sAlarmFile()
 {
-    const QString path = R36S_FILES_DIR + "warning_alarm.wav";
+    // R36S: one alarm sound for every car: FastECU-Files/TuneManager/warning_alarm.wav
+    // (R36S_FILES_DIR = FastECU-Files for None, or the active car's folder under TuneManager/,
+    // with or without an owner). No TuneManager folder: FastECU-Files, as before.
+    const QString filesDir = QDir::cleanPath(R36S_FILES_DIR);
+    const int tmPos = filesDir.indexOf("/TuneManager/");
+    QString alarmDir = (tmPos >= 0 ? filesDir.left(tmPos) : filesDir) + "/TuneManager";
+    if (!QDir(alarmDir).exists())
+        alarmDir = filesDir;
+    const QString path = alarmDir + "/warning_alarm.wav";
     if (QFile::exists(path))
         return path;
     const int rate = 22050;
@@ -3794,6 +3803,38 @@ void MainWindow::ssm_kline_init()
         delay(200);
         received = serial->read_serial_data(serial_read_short_timeout);
         emit LOG_D("K-Line SSM init response: " + parse_message_to_hex(received), true, true);
+        // R36S: skip whole frames that are not the init reply (80 f0 10 LL ff ...). After a disconnect
+        // while logging the ECU can still be sending logging replies (80 f0 10 LL e8 ...); taking one
+        // as the init gave a wrong ECU ID (3F8000..) and the wrong log parameters.
+        int r36sSkipped = 0;
+        while (received.length() >= 5 && !((uint8_t)received.at(0) == 0x80 && (uint8_t)received.at(4) == 0xff) && loopcount < 40)
+        {
+            if ((uint8_t)received.at(0) == 0x80)
+            {
+                const int frameLen = (uint8_t)received.at(3) + 5;
+                if (received.length() < frameLen)
+                    received.append(serial->read_serial_data(50));
+                if (received.length() >= frameLen)
+                {
+                    received.remove(0, frameLen);
+                    r36sSkipped++;
+                }
+            }
+            else
+                received.remove(0, 1);
+            if (received.length() < 5)
+                received.append(serial->read_serial_data(50));
+            loopcount++;
+        }
+        if (r36sSkipped)
+            emit LOG_D("K-Line SSM init: skipped " + QString::number(r36sSkipped) + " frame(s) that were not the init reply", true, true);
+        if (received.length() >= 5 && (uint8_t)received.at(4) != 0xff)
+        {
+            emit LOG_D("K-Line SSM init: no init reply yet, trying again", true, true);
+            ecu_init_started = false;
+            return;
+        }
+        loopcount = 0;
         while (received.length() < 4 && loopcount < 10)
         {
             received.append(serial->read_serial_data(50));
@@ -4019,7 +4060,13 @@ void MainWindow::read_log_serial_data()
         if (logging_state)
             r36sJackPoll(serial);   // R36S: Tactrix AUX bytes came in with the same Tactrix read (only while logging)
 
-        logparams_read_active = false;
+logparams_read_active = false;
+        // R36S: Disconnect pressed during this read: do it now that no read is using the interface
+        if (r36sDisconnectRequested)
+        {
+            r36sDisconnectRequested = false;
+            disconnect_from_ecu();
+        }
     }
 }
 

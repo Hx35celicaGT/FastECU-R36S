@@ -70,3 +70,4 @@ The full history is in the git log (`git log d7198f1..`). In short:
 | 2026-11-27 | Dyno settings window, Ctrl+D, FN + D-pad up; palette colours like the CSV viewer; Acceleration method (wheel HP from speed), car settings, time-based smoothing; speed from gear ratios; tire width / sidewall / rim. |
 | 2026-11-28 | Quiet build (no warnings from `log_operations_ssm.cpp`); unused Open-other CSV code removed. |
 | 2026-11-29 | 2D/3D no longer off centre on the R36S (long CSV viewer top line widened the desktops window); CSV viewer FN+R1 = next quick view, FN+L1 = Dyno view on / off; calibration list Y opens and closes maps; Help > Controls up to date. |
+| 2026-12-11 | Disconnect stops Logging / Log to CSV first (stop read sent, 6 boxes hidden); no crash from the interface being replaced while a timer ran (Disconnect with gauges, Refresh); Connect skips left-over logging frames (no more ECU ID 3F8000..); no log line for empty reads |

@@ -641,9 +641,13 @@ void SerialPortActionsDirect::close_j2534_serial_port()
     openedSerialPort.clear();
     char dllName[256];
     j2534->getDllName(dllName);
-    delete j2534;
-    delay(100);
+    // R36S: the new J2534 object is in place before the old one is deleted. Before, j2534 pointed
+    // at the deleted object during delay(100), which runs the event loop: a timer or a button
+    // (Refresh, the log poll) using the interface then used freed memory -> crash.
+    J2534 *oldJ2534 = j2534;
     j2534 = new J2534();
+    delete oldJ2534;
+    delay(100);
     j2534->setDllName(dllName);
 #if defined Q_OS_UNIX
     QObject::connect(j2534, &J2534::LOG_E, this, &SerialPortActionsDirect::LOG_E);

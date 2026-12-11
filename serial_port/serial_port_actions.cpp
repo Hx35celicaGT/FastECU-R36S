@@ -1008,7 +1008,8 @@ QByteArray SerialPortActions::read_serial_obd_data(uint16_t timeout)
     if (isDirectConnection())
     {
         response = serial_direct->read_serial_obd_data(timeout);
-        emit LOG_D("Response: " + parse_message_to_hex(response.mid(0,20)), true, true);
+        if (!response.isEmpty())    // R36S: no line for empty reads (thousands a second)
+            emit LOG_D("Response: " + parse_message_to_hex(response.mid(0,20)), true, true);
     }
 
     set_comm_busy(false);
@@ -1021,7 +1022,8 @@ QByteArray SerialPortActions::read_serial_data(uint16_t timeout)
     if (isDirectConnection())
     {
         response = serial_direct->read_serial_data(timeout);
-        emit LOG_D("Response: " + parse_message_to_hex(response.mid(0,20)), true, true);
+        if (!response.isEmpty())    // R36S: no line for empty reads (thousands a second)
+            emit LOG_D("Response: " + parse_message_to_hex(response.mid(0,20)), true, true);
         if (get_read_vbatt())
         {
             vBatt = serial_direct->read_vbatt();
@@ -1033,7 +1035,8 @@ QByteArray SerialPortActions::read_serial_data(uint16_t timeout)
     else
     {
         response = qtrohelper::slot_sync(serial_remote->read_serial_data(timeout));
-        emit LOG_D("Response: " + parse_message_to_hex(response.mid(0,20)), true, true);
+        if (!response.isEmpty())    // R36S: no line for empty reads
+            emit LOG_D("Response: " + parse_message_to_hex(response.mid(0,20)), true, true);
         if (get_read_vbatt())
         {
             vBatt = qtrohelper::slot_sync(serial_remote->read_vbatt());

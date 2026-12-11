@@ -253,6 +253,7 @@ private:
     QTimer *logparams_poll_timer;
     uint16_t logparams_poll_timer_timeout = 10;
     bool logparams_read_active = false;
+    bool r36sDisconnectRequested = false;   // R36S: Disconnect pressed during a log read: done after the read
 
     QElapsedTimer *log_speed_timer;
 
