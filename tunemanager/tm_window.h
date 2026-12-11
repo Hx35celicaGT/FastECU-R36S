@@ -115,12 +115,12 @@ private:
     QComboBox *protocolBox, *flashBox, *logBox;
     QLabel *logProtocolLabel;
     QRadioButton *ecuflashRadio, *romraiderRadio;
-    QCheckBox *ownCopyCheck;
+    QRadioButton *internalDefRadio, *ownCopyCheck;     // Internal (the unit's library) / Custom (the car's own)
     QLabel *defInfo;
     QListWidget *defList;
     QPushButton *addDefBtn, *remDefBtn;
     QRadioButton *loggerDefault, *loggerFromList;
-    QCheckBox *loggerOwnCheck;
+    QRadioButton *loggerOwnCheck;                      // Custom (the car's own logger)
     QLabel *loggerInfo;
     QListWidget *loggerList;
     QPushButton *loggerAddBtn, *loggerRemBtn;
@@ -134,6 +134,7 @@ private:
 
     // Definitions, kept while the dialog is open, applied on OK
     QStringList rrChecked;        // RomRaider file names ticked
+    QString ecuflashFolder;       // Custom EcuFlash: folder inside the car's definitions/ECUFlash ("" = ECUFlash)
     QStringList removeDefs;       // own-copy files to move to the Recycle-Bin
     QList<QPair<QString, QString>> pendingDefs;   // (ECUFlash|Romraider, source path) to copy in
 

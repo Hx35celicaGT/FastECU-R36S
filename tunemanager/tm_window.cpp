@@ -460,7 +460,7 @@ void TmWindow::showDetails()
     {
         QStringList names;
         for (const QString &f : core->romraiderPaths(c)) names << QFileInfo(f).fileName();
-        defs = "RomRaider, " + QString(own ? "this car's own copy" : "shared") + ": "
+        defs = "RomRaider, " + QString(own ? "Custom" : "Internal") + ": "
              + (names.isEmpty() ? QString("<font color='red'>no file picked</font>") : names.join(", ").toHtmlEscaped());
     }
     else
@@ -470,10 +470,13 @@ void TmWindow::showDetails()
         QDirIterator di(core->ecuflashDir(c), QStringList() << "*.xml" << "*.XML", QDir::Files, QDirIterator::Subdirectories);
         while (di.hasNext()) { di.next(); n++; }
         if (own)
-            defs = QString("EcuFlash, this car's own copy (%1 files)").arg(n) + (n ? QString() : QString(" <font color='red'>empty</font>"));
+            defs = QString("EcuFlash, Custom (%1 files)").arg(n) + (n ? QString() : QString(" <font color='red'>empty</font>"));
         else
-            defs = "Using EcuFlash rommetadata: " + core->ecuflashDir(c).toHtmlEscaped()
+            defs = "EcuFlash, Internal: " + core->ecuflashDir(c).toHtmlEscaped()
                  + (n ? QString() : QString(" <font color='red'>(no .xml files found there)</font>"));
+        if (own)    // the Internal library is big (850+ files): checked at Receive zip only
+            for (const QString &dup : core->duplicateDefinitions(core->ecuflashDir(c)))
+                defs += "<br><font color='red'>Same ID twice: " + dup.toHtmlEscaped() + "</font>";
     }
 
     int roms = QDir(dir + "/roms").entryList(QDir::Files).count();
@@ -486,8 +489,8 @@ void TmWindow::showDetails()
     h += "Definitions: " + defs;
     QString lg;
     if (c.loggerSource == "default") lg = "Default (same as None)";
-    else if (c.loggerSource == "shared") lg = c.loggerName.toHtmlEscaped() + " (Romraider/Logger)";
-    else if (c.loggerSource == "own") lg = c.loggerName.toHtmlEscaped() + " (this car's own copy)";
+    else if (c.loggerSource == "shared") lg = c.loggerName.toHtmlEscaped() + " (Internal)";
+    else if (c.loggerSource == "own") lg = c.loggerName.toHtmlEscaped() + " (Custom)";
     else lg = core->loggerAbs(c.loggerFile).toHtmlEscaped();
     if (c.loggerSource != "default" && !QFileInfo::exists(core->loggerPath(c)))
         lg += " <font color='red'>(file not found)</font>";
@@ -1500,6 +1503,7 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
             car.protocol = core->protocolOfId(core->protocolId(car));
     }
     rrChecked = car.romraiderFiles;
+    ecuflashFolder = car.ecuflashFolder;
 
     QWidget *content = new QWidget;           // in a scroll area on the R36S
     QVBoxLayout *lay = new QVBoxLayout(content);
@@ -1581,13 +1585,24 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
     QHBoxLayout *fr = new QHBoxLayout;
     ecuflashRadio = new QRadioButton("EcuFlash");
     romraiderRadio = new QRadioButton("RomRaider");
+    QButtonGroup *formatGroup = new QButtonGroup(this);      // EcuFlash / RomRaider
+    formatGroup->addButton(ecuflashRadio);
+    formatGroup->addButton(romraiderRadio);
     (car.defFormat == "romraider" ? romraiderRadio : ecuflashRadio)->setChecked(true);
-    ownCopyCheck = new QCheckBox("Use this car's own copy instead (advanced)");
-    ownCopyCheck->setChecked(car.defSource == "own");
+    // Internal = the unit's own library (FastECU-Files/definitions); Custom = this car's definitions/,
+    // which travels in the car zip
+    internalDefRadio = new QRadioButton("Internal");
+    ownCopyCheck = new QRadioButton("Custom");
+    QButtonGroup *sourceGroup = new QButtonGroup(this);
+    sourceGroup->addButton(internalDefRadio);
+    sourceGroup->addButton(ownCopyCheck);
+    (car.defSource == "own" ? ownCopyCheck : internalDefRadio)->setChecked(true);
     fr->addWidget(new QLabel("FastECU uses:"));
     fr->addWidget(ecuflashRadio);
     fr->addWidget(romraiderRadio);
     fr->addSpacing(20);
+    fr->addWidget(new QLabel("From:"));
+    fr->addWidget(internalDefRadio);
     fr->addWidget(ownCopyCheck);
     fr->addStretch();
     dl->addLayout(fr);
@@ -1606,7 +1621,7 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
     dl->addLayout(db);
     lay->addWidget(defGroup);
     connect(ecuflashRadio, &QRadioButton::toggled, this, [this]() { rebuildDefList(); });
-    connect(ownCopyCheck, &QCheckBox::toggled, this, [this]() { rebuildDefList(); });
+    connect(ownCopyCheck, &QAbstractButton::toggled, this, [this]() { rebuildDefList(); });
     connect(addDefBtn, &QPushButton::clicked, this, [this]() { addDefinitions(); });
     connect(remDefBtn, &QPushButton::clicked, this, [this]() { removeDefinition(); });
     connect(defList, &QListWidget::itemChanged, this, [this](QListWidgetItem *it) {
@@ -1625,11 +1640,14 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
     QVBoxLayout *ll = new QVBoxLayout(logGroup);
     QHBoxLayout *lr = new QHBoxLayout;
     loggerDefault = new QRadioButton("Default (same as None)");
-    loggerFromList = new QRadioButton("Pick from list");
-    loggerOwnCheck = new QCheckBox("Use this car's own copy instead (advanced)");
+    loggerFromList = new QRadioButton("Internal");
+    loggerOwnCheck = new QRadioButton("Custom");
+    QButtonGroup *loggerGroup = new QButtonGroup(this);
+    loggerGroup->addButton(loggerDefault);
+    loggerGroup->addButton(loggerFromList);
+    loggerGroup->addButton(loggerOwnCheck);
     lr->addWidget(loggerDefault);
     lr->addWidget(loggerFromList);
-    lr->addSpacing(20);
     lr->addWidget(loggerOwnCheck);
     lr->addStretch();
     ll->addLayout(lr);
@@ -1669,25 +1687,29 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
         }
     }
     loggerChosen = car.loggerName;
-    (car.loggerSource == "default" ? loggerDefault : loggerFromList)->setChecked(true);
-    loggerOwnCheck->setChecked(car.loggerSource == "own");
+    (car.loggerSource == "default" ? loggerDefault : car.loggerSource == "own" ? loggerOwnCheck : loggerFromList)->setChecked(true);
     connect(loggerDefault, &QRadioButton::toggled, this, [this]() { rebuildLoggerList(); });
-    connect(loggerOwnCheck, &QCheckBox::toggled, this, [this](bool on) {
-        if (on) loggerFromList->setChecked(true);
-        rebuildLoggerList();
-    });
+    connect(loggerOwnCheck, &QAbstractButton::toggled, this, [this]() { rebuildLoggerList(); });
     connect(loggerList, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *it) {
         if (it && (it->flags() & Qt::ItemIsSelectable))
             loggerChosen = it->data(Qt::UserRole).toString();
     });
     connect(loggerAddBtn, &QPushButton::clicked, this, [this]() {
-        QStringList files = tmPickFiles(this, "Add logger definitions", core->sharedLoggerDir(),
+        // Opens in the car's own Logger folder; go up to the library (or anywhere) to pick more
+        const QString own = core->ownLoggerDir(name);
+        QDir().mkpath(own);
+        QStringList files = tmPickFiles(this, "Add logger definitions", own,
                                         "Logger definition (*.xml *.XML)", true);
         for (const QString &f : files)
-            if (!pendingLoggers.contains(f))
-                pendingLoggers << f;
+            if (!QDir::cleanPath(QFileInfo(f).absoluteFilePath()).startsWith(QDir::cleanPath(own) + "/")
+                && !pendingLoggers.contains(f))
+                pendingLoggers << f;                    // not in the car yet: copied in on OK
         if (!files.isEmpty())
-            loggerChosen = QFileInfo(files.last()).fileName();
+        {
+            const QString last = QDir::cleanPath(QFileInfo(files.last()).absoluteFilePath());
+            loggerChosen = last.startsWith(QDir::cleanPath(own) + "/") ? QDir(own).relativeFilePath(last)
+                                                                        : QFileInfo(last).fileName();
+        }
         rebuildLoggerList();
     });
     connect(loggerRemBtn, &QPushButton::clicked, this, [this]() {
@@ -1743,27 +1765,22 @@ TmCarDialog::TmCarDialog(TmCore *c, const QString &carName, QWidget *parent)
     QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     connect(bb, &QDialogButtonBox::accepted, this, &TmCarDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    // The whole form scrolls (R36S 640 x 480, and a PC screen too): nothing is squeezed or cut off;
+    // it follows the field that L1/R1 (Tab) moves to
+    QScrollArea *sa = new QScrollArea;
+    sa->setWidget(content);
+    sa->setWidgetResizable(true);
+    sa->setFrameShape(QFrame::NoFrame);
+    outer->addWidget(sa, 1);
+    outer->addWidget(bb);
+    connect(qApp, &QApplication::focusChanged, this, [sa, content](QWidget *, QWidget *now) {
+        if (now && content->isAncestorOf(now))
+            sa->ensureWidgetVisible(now, 10, 40);
+    });
     if (g_tmR36s)
-    {
-        // 640 x 480: the whole form scrolls; it follows the field that L1/R1 moves to
-        QScrollArea *sa = new QScrollArea;
-        sa->setWidget(content);
-        sa->setWidgetResizable(true);
-        sa->setFrameShape(QFrame::NoFrame);
-        outer->addWidget(sa, 1);
-        outer->addWidget(bb);
-        connect(qApp, &QApplication::focusChanged, this, [sa, content](QWidget *, QWidget *now) {
-            if (now && content->isAncestorOf(now))
-                sa->ensureWidgetVisible(now, 10, 40);
-        });
         tmR36sDialog(this);
-    }
     else
-    {
-        outer->addWidget(content);
-        outer->addWidget(bb);
-        resize(760, 600);
-    }
+        resize(780, 700);
 }
 
 void TmCarDialog::setOwner(const QString &owner)
@@ -1786,32 +1803,60 @@ void TmCarDialog::protocolChanged()
     logProtocolLabel->setText(p.logProtocol);
 }
 
+// Custom definitions: where a picked file goes in the car's definitions/<sub>
+// (sub = ECUFlash | Romraider). A file already in the car's folder stays where it is.
+// A file from FastECU-Files/definitions/<sub>/... keeps its place (rommetadata/subaru/x.xml),
+// so the car's folder is laid out like the library. From anywhere else: ECUFlash/rommetadata/
+// or Romraider/.
+static QString tmCustomDest(TmCore *core, const QString &car, const QString &sub, const QString &src)
+{
+    const QString carSub = QDir::cleanPath(core->carDir(car) + "/definitions/" + sub);
+    const QString libSub = QDir::cleanPath(core->filesRoot() + "/definitions/" + sub);
+    const QString s = QDir::cleanPath(QFileInfo(src).absoluteFilePath());
+    if (s.startsWith(carSub + "/"))
+        return s;
+    if (s.startsWith(libSub + "/"))
+        return carSub + "/" + s.mid(libSub.length() + 1);
+    return carSub + (sub == "ECUFlash" ? "/rommetadata/" : "/") + QFileInfo(s).fileName();
+}
 // The list shows what FastECU will use, for the format + shared/own picked
 void TmCarDialog::rebuildDefList()
 {
     const bool rr = romraiderRadio->isChecked();
     const bool own = ownCopyCheck->isChecked();
     const QString sub = rr ? "Romraider" : "ECUFlash";
-    const QString dir = own ? core->carDir(name) + "/definitions/" + sub
-                            : (rr ? core->filesRoot() + "/definitions/Romraider" : core->sharedEcuflashDir());
-
-    addDefBtn->setEnabled(own);
-    remDefBtn->setEnabled(own);
-    if (!own && !rr)
-        defInfo->setText("<b>Using EcuFlash rommetadata:</b> " + dir.toHtmlEscaped() +
-                         "<br>(same folder as None; FastECU follows the includes, e.g. MeRpMod &gt; E2VG221D &gt; 32BITBASE)");
-    else if (!own && rr)
-        defInfo->setText("Tick the RomRaider file(s) for this car, from FastECU-Files/definitions/Romraider:");
-    else if (rr)
-        defInfo->setText("This car's own RomRaider files (in its definitions/Romraider). Add files copies them in; tick the one(s) to use:");
+    // EcuFlash: the folder is picked automatically, Internal and Custom alike (Custom = the same
+    // place inside the car's definitions/, e.g. ECUFlash/rommetadata). RomRaider: tick the file(s).
+    const QString dir = rr ? (own ? core->carDir(name) : core->filesRoot()) + "/definitions/Romraider"
+                           : (own ? core->customEcuflashDir(name) : core->sharedEcuflashDir());
+    if (!rr)
+    {
+        int n = 0;
+        QDirIterator di(dir, QStringList() << "*.xml" << "*.XML", QDir::Files, QDirIterator::Subdirectories);
+        while (di.hasNext()) { di.next(); n++; }
+        QString t = (own ? "<b>Custom</b> (this car's folder, sent in the car zip): "
+                         : "<b>Internal</b> (this unit's library): ") + dir.toHtmlEscaped()
+                    + QString("  (%1 .xml)").arg(n)
+                    + "<br>(FastECU follows the includes, e.g. MeRpMod &gt; E2VG221D &gt; 32BITBASE)";
+        if (own && n == 0)
+            t += "<br><font color='red'>No .xml files there yet.</font>";
+        if (own)
+            for (const QString &dup : core->duplicateDefinitions(dir))
+                t += "<br><font color='red'>Same ID twice: " + dup.toHtmlEscaped() + "</font>";
+        defInfo->setText(t);
+    }
+    else if (own)
+        defInfo->setText("<b>Custom</b> (this car's folder, sent in the car zip): " + dir.toHtmlEscaped()
+                         + "<br>Tick the file(s) to use. Add files copies more in.");
     else
-        defInfo->setText("This car's own EcuFlash files (in its definitions/ECUFlash): the whole chain, e.g. "
-                         "MeRpMod xml + stock ECU xml + base xml. Add files copies them in.");
-
-    const bool showList = rr || own;     // shared EcuFlash: one line, no file list
+        defInfo->setText("<b>Internal</b> (this unit's library): " + dir.toHtmlEscaped() + "<br>Tick the file(s) to use:");
+ 
+    const bool showList = rr;            // EcuFlash: one line, no file list (Internal and Custom)
     defList->setVisible(showList);
-    addDefBtn->setVisible(showList);
-    remDefBtn->setVisible(showList);
+    addDefBtn->setText("Add files...");
+    addDefBtn->setVisible(rr && own);    // only Custom RomRaider copies files in
+    remDefBtn->setVisible(rr && own);
+
     QSignalBlocker block(defList);
     defList->clear();
     if (!showList)
@@ -1832,17 +1877,21 @@ void TmCarDialog::rebuildDefList()
         std::sort(names.begin(), names.end(), [](const QString &a, const QString &b) {
             return a.compare(b, Qt::CaseInsensitive) < 0; });
     }
+    // A picked file shows where it will be in the car (e.g. rommetadata/subaru/E2UE101I.xml)
+    auto relOf = [this, &dir, &sub](const QString &src) {
+        return QDir(dir).relativeFilePath(tmCustomDest(core, name, sub, src)); };
     if (own)
         for (const auto &pd : pendingDefs)
-            if (pd.first == sub && !names.contains(QFileInfo(pd.second).fileName()))
-                names << QFileInfo(pd.second).fileName();
-
+            if (pd.first == sub && !names.contains(relOf(pd.second)))
+                names << relOf(pd.second);
+ 
     for (const QString &n : names)
     {
         bool pending = false;
         for (const auto &pd : pendingDefs)
-            if (own && pd.first == sub && QFileInfo(pd.second).fileName() == n)
+            if (own && pd.first == sub && relOf(pd.second) == n)
                 pending = true;
+
         QListWidgetItem *it = new QListWidgetItem(n + (pending ? "   (new)" : ""), defList);
         it->setData(Qt::UserRole, QDir(dir).absoluteFilePath(n));
         it->setData(Qt::UserRole + 3, n);
@@ -1874,9 +1923,9 @@ void TmCarDialog::rebuildLoggerList()
     if (def)
         loggerInfo->setText("Uses the logger definition None uses (FastECU Settings > RomRaider Logger File).");
     else if (own)
-        loggerInfo->setText("This car's own logger files (in its definitions/Romraider/Logger). Add files copies them in; pick the one to use:");
+        loggerInfo->setText("<b>Custom</b>: this car's definitions/Romraider/Logger (sent in the car zip). Pick the one to use:");
     else
-        loggerInfo->setText("Pick the logger definition from " + dir + ":");
+        loggerInfo->setText("<b>Internal</b>: pick the logger definition from " + dir.toHtmlEscaped() + ":");
 
     QSignalBlocker block(loggerList);
     loggerList->clear();
@@ -1920,15 +1969,23 @@ void TmCarDialog::rebuildLoggerList()
 
 void TmCarDialog::addDefinitions()
 {
-    const bool rr = romraiderRadio->isChecked();
+    const bool rr = romraiderRadio->isChecked();     // the button only shows for Custom RomRaider
     const QString sub = rr ? "Romraider" : "ECUFlash";
+    // Opens in the car's own folder (ECUFlash/rommetadata or Romraider): what is there already.
+    // Go up to the library (or anywhere) to pick more; OK copies them in, laid out like the library.
+    const QString carSub = core->carDir(name) + "/definitions/" + sub;
+    const QString start = rr ? carSub : carSub + "/rommetadata";
+    QDir().mkpath(start);
     QStringList files = tmPickFiles(this, rr ? "Add RomRaider definitions" : "Add EcuFlash definitions",
-                                    core->filesRoot() + "/definitions/" + sub, "Definitions (*.xml *.XML)", true);
+                                    start, "Definitions (*.xml *.XML)", true);
     for (const QString &f : files)
     {
-        pendingDefs << qMakePair(sub, f);
-        if (rr && !rrChecked.contains(QFileInfo(f).fileName()))
-            rrChecked << QFileInfo(f).fileName();
+        const QString dest = tmCustomDest(core, name, sub, f);
+        const QString rel = QDir(carSub).relativeFilePath(dest);
+        if (QDir::cleanPath(QFileInfo(f).absoluteFilePath()) != dest)     // not in the car yet: copy on OK
+            pendingDefs << qMakePair(sub, f);
+        if (rr && !rrChecked.contains(rel))
+            rrChecked << rel;
     }
     rebuildDefList();
 }
@@ -1942,8 +1999,10 @@ void TmCarDialog::removeDefinition()
     const QString sub = romraiderRadio->isChecked() ? "Romraider" : "ECUFlash";
     if (it->data(Qt::UserRole + 1).toString() == "existing")
         removeDefs << it->data(Qt::UserRole).toString();
+    const QString carSub = core->carDir(name) + "/definitions/" + sub;
     for (int i = pendingDefs.size() - 1; i >= 0; i--)
-        if (pendingDefs.at(i).first == sub && QFileInfo(pendingDefs.at(i).second).fileName() == n)
+        if (pendingDefs.at(i).first == sub &&
+            QDir(carSub).relativeFilePath(tmCustomDest(core, name, sub, pendingDefs.at(i).second)) == n)
             pendingDefs.removeAt(i);
     rrChecked.removeAll(n);
     rebuildDefList();
@@ -2012,7 +2071,7 @@ void TmCarDialog::accept()
         QMessageBox::warning(this, windowTitle(), "An owner name can only use letters, numbers, space, - _ and .");
         return;
     }
-    if (loggerFromList->isChecked() && loggerChosen.isEmpty())
+    if ((loggerFromList->isChecked() || loggerOwnCheck->isChecked()) && loggerChosen.isEmpty())
     {
         QMessageBox::warning(this, "Logger definition", "Pick a logger definition in the list, or choose Default.");
         return;
@@ -2047,6 +2106,7 @@ void TmCarDialog::accept()
     c.logProtocol = logProtocolLabel->text();
     c.defFormat = rr ? "romraider" : "ecuflash";
     c.defSource = ownCopyCheck->isChecked() ? "own" : "shared";
+    c.ecuflashFolder.clear();           // automatic now (Tune Manager picks it like Internal)
     c.romraiderFiles = rr ? rrChecked : QStringList();
     if (loggerDefault->isChecked())
         c.loggerSource = "default";
@@ -2069,8 +2129,11 @@ void TmCarDialog::accept()
             problems << "Could not remove " + f;
     for (const auto &pd : pendingDefs)
     {
-        QString dest = dir + "/definitions/" + pd.first + "/" + QFileInfo(pd.second).fileName();
+        const QString dest = tmCustomDest(core, name, pd.first, pd.second);
+        if (QDir::cleanPath(QFileInfo(pd.second).absoluteFilePath()) == dest)
+            continue;                                   // already in the car
         if (QFileInfo::exists(dest))
+ 
         {
             if (QMessageBox::question(this, "Definitions", QFileInfo(dest).fileName() + " is already in this car.\nReplace it? (the old one goes to the Recycle-Bin)",
                                       QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)

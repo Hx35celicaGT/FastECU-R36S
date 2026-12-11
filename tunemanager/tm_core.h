@@ -32,6 +32,8 @@ struct TmCar
     QString defFormat = "ecuflash";  // ecuflash | romraider
     QString defSource = "shared";    // shared = FastECU-Files/definitions | own = the car's definitions/
     QStringList romraiderFiles;      // RomRaider: file names picked (in the shared or own Romraider folder)
+    QString ecuflashFolder;          // own EcuFlash: the folder FastECU uses, inside the car's
+                                     // definitions/ECUFlash (e.g. "rommetadata"; "" = ECUFlash itself)
     QString loggerSource = "default"; // default (None's logger) | shared | own | file (older car.ini: loggerFile)
     QString loggerName;          // shared/own: file name inside the Logger folder (may include a subfolder)
     QString loggerFile;          // older car.ini only: full path or @FILES/...
@@ -73,6 +75,10 @@ public:
     // Definition folders (shared or the car's own). Shared EcuFlash = the folder None uses.
     QString sharedEcuflashDir() const;
     QString ecuflashDir(const TmCar &c) const;
+    // Custom EcuFlash, picked automatically like Internal: the same place inside the car's
+    // definitions/ as Internal has inside FastECU-Files/definitions (e.g. ECUFlash/rommetadata),
+    // when the car has that folder; otherwise the car's definitions/ECUFlash
+    QString customEcuflashDir(const QString &car) const;
     QString romraiderDir(const TmCar &c) const;
     QStringList romraiderPaths(const TmCar &c) const;   // full paths of the picked files that exist
 
@@ -94,6 +100,8 @@ public:
 
     QString sharedLoggerDir() const { return m_root + "/definitions/Romraider/Logger"; }
     QString ownLoggerDir(const QString &car) const { return carDir(car) + "/definitions/Romraider/Logger"; }
+       // EcuFlash XMLs in dir (and below) that share a ROM ID (<xmlid>): "E2VL001B: a.xml, b/c.xml"
+    QStringList duplicateDefinitions(const QString &dir) const;
     QString loggerPath(const TmCar &c) const;          // full path of the car's logger ("" = Default)
     QString loggerAbs(const QString &stored) const;   // car.ini value -> full path ("" stays "")
     QString loggerStored(const QString &abs) const;   // full path -> car.ini value (relative if inside FastECU-Files)

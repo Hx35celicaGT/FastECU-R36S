@@ -123,7 +123,10 @@ QStringList TmCore::owners() const
     QStringList out;
     QDir d(tmDir());
     for (const QString &n : d.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase))
-        if (!n.startsWith('.') && !QFileInfo::exists(d.filePath(n + "/car.ini")))
+        if (!n.startsWith('.') && !QFileInfo::exists(d.filePath(n + "/car.ini"))
+            // R36S: a car's layout without a car.ini (e.g. ExampleProjectStructure, to copy from
+            // by hand) is not an owner
+            && !QFileInfo::exists(d.filePath(n + "/roms")) && !QFileInfo::exists(d.filePath(n + "/definitions")))
             out << n;
     return out;
 }
@@ -231,6 +234,7 @@ bool TmCore::loadCar(const QString &name, TmCar &c) const
     c.logProtocol = s.value("Car/log_protocol").toString();
     c.defFormat = s.value("Definitions/format", "ecuflash").toString();
     c.defSource = s.value("Definitions/source", "shared").toString();
+    c.ecuflashFolder = s.value("Definitions/ecuflash_folder").toString();
     c.romraiderFiles = s.value("Definitions/romraider_files").toStringList();
     c.loggerFile = s.value("Logger/file").toString();
     c.loggerName = s.value("Logger/name").toString();
@@ -251,6 +255,10 @@ bool TmCore::saveCar(const TmCar &c, QString *err) const
     s.setValue("Car/log_protocol", c.logProtocol);
     s.setValue("Definitions/format", c.defFormat);
     s.setValue("Definitions/source", c.defSource);
+    if (c.ecuflashFolder.isEmpty())
+        s.remove("Definitions/ecuflash_folder");
+    else
+        s.setValue("Definitions/ecuflash_folder", c.ecuflashFolder);
     s.setValue("Definitions/romraider_files", c.romraiderFiles);
     s.setValue("Logger/source", c.loggerSource);
     s.setValue("Logger/name", c.loggerName);
@@ -335,7 +343,21 @@ QString TmCore::sharedEcuflashDir() const
 
 QString TmCore::ecuflashDir(const TmCar &c) const
 {
-    return c.defSource == "own" ? carDir(c.name) + "/definitions/ECUFlash" : sharedEcuflashDir();
+    return c.defSource == "own" ? customEcuflashDir(c.name) : sharedEcuflashDir();
+}
+ 
+QString TmCore::customEcuflashDir(const QString &car) const
+{
+    const QString base = carDir(car) + "/definitions";
+    const QString lib = QDir::cleanPath(m_root + "/definitions");
+    const QString shared = QDir::cleanPath(sharedEcuflashDir());
+    if (shared.startsWith(lib + "/"))
+    {
+        const QString mirror = base + "/" + shared.mid(lib.length() + 1);    // e.g. .../ECUFlash/rommetadata
+        if (QFileInfo(mirror).isDir())
+            return mirror;
+    }
+    return base + "/ECUFlash";            // FastECU reads its subfolders too (rommetadata/...)
 }
 
 QString TmCore::romraiderDir(const TmCar &c) const
@@ -826,15 +848,45 @@ QString TmCore::filesDirForLaunch(QString *note)
     return m_root;
 }
 
-
+// ---------------------------------------------------------------- duplicate definitions
+ 
+// EcuFlash XMLs in dir (and its subfolders) that share a ROM ID. FastECU takes the longest matching
+// ID, so two files with the SAME ID leave it to the order the files are found on disk.
+QStringList TmCore::duplicateDefinitions(const QString &dir) const
+{
+    QMap<QString, QStringList> byId;          // upper-case xmlid -> files (relative to dir)
+    QMap<QString, QString> shown;             // upper-case xmlid -> the ID as written
+    static const QRegularExpression rx("<xmlid>\\s*([^<\\s]+)\\s*</xmlid>", QRegularExpression::CaseInsensitiveOption);
+    QDirIterator di(dir, QStringList() << "*.xml" << "*.XML", QDir::Files, QDirIterator::Subdirectories);
+    while (di.hasNext())
+    {
+        const QString path = di.next();
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly))
+            continue;
+        const QString head = QString::fromUtf8(f.read(16384));    // <romid> is near the top
+        const QRegularExpressionMatch m = rx.match(head);
+        if (!m.hasMatch())
+            continue;
+        const QString id = m.captured(1).toUpper();
+        byId[id] << QDir(dir).relativeFilePath(path);
+        shown.insert(id, m.captured(1));
+    }
+    QStringList out;
+    for (auto it = byId.constBegin(); it != byId.constEnd(); ++it)
+        if (it.value().size() > 1)
+            out << shown.value(it.key()) + ": " + it.value().join(", ");
+    return out;
+}
 // ---------------------------------------------------------------- Send zip / Receive zip
 
 /// Top-level parts of a car folder that never go in the zip
-// (History/ = the PC's archive of old ROMs and logs, kept on each side)
+// (History/ = the PC's archive of old ROMs and logs, kept on each side).
+// The car's own (Custom) definitions/ DO go: Receive zip replaces them like everything else.
 static bool tmZipSkipped(const QString &rel)
 {
     const QString top = rel.section('/', 0, 0);
-    return top == "definitions" || top == "export" || top == "import" || top == "pc_windows.txt"
+    return top == "export" || top == "import" || top == "pc_windows.txt"
         || top.compare("History", Qt::CaseInsensitive) == 0
         || top.startsWith(".");
 }
@@ -961,7 +1013,10 @@ bool TmCore::peekZip(const QString &zip, QString *car, int *files, QDateTime *ne
 QString TmCore::recycle(const QString &path) const
 {
     const QString rel = QDir(m_root).relativeFilePath(path);
-    const QString dest = m_root + "/Recycle-Bin/" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HHmmss") + "/" + rel;
+    const QString stamp = QDateTime::currentDateTime().toString("yyyy-MM-dd_HHmmss");
+    QString dest = m_root + "/Recycle-Bin/" + stamp + "/" + rel;
+    for (int n = 2; QFileInfo::exists(dest); n++)        // twice in the same second
+        dest = m_root + "/Recycle-Bin/" + stamp + "_" + QString::number(n) + "/" + rel;
     QDir().mkpath(QFileInfo(dest).absolutePath());
     return QFile::rename(path, dest) ? dest : QString();
 }
@@ -1009,10 +1064,18 @@ bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes,
         QDir(tmp).removeRecursively();
         return false;
     }
-    // Nothing from the zip under definitions/ export/ import/ (definitions travel on their own),
-    // and never a device report (only there if someone zipped a car folder with one in it)
-    for (const char *sub : { "definitions", "export", "import", "R36S-report" })
+    // Nothing from the zip under export/ import/, and never a device report (only there if someone
+    // zipped a car folder with one in it). A definitions/ in the zip = the car's Custom definitions:
+    // they replace the car's, like everything else.
+    for (const char *sub : { "export", "import", "R36S-report" })
         QDir(tmp + "/" + sub).removeRecursively();
+    const bool zipDefs = QFileInfo::exists(tmp + "/definitions");
+    int zipDefFiles = 0;
+    if (zipDefs)
+    {
+        QDirIterator di(tmp + "/definitions", QDir::Files, QDirIterator::Subdirectories);
+        while (di.hasNext()) { di.next(); zipDefFiles++; }
+    }
     // ... nor a History/ (older zips may have one): the car's own History/ is kept below
     for (const QString &d : QDir(tmp).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
         if (d.compare("History", Qt::CaseInsensitive) == 0)
@@ -1021,9 +1084,12 @@ bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes,
     const bool existed = QFileInfo::exists(dir);
     if (existed)
     {
-        // Kept from the car as it is: its own definitions, its export/ and import/ folders,
-        // and its History/ (old ROMs and logs, any case: History, history ...)
-        QStringList keep = { "definitions", "export", "import" };
+        // Kept from the car as it is: its export/ and import/ folders, its History/ (old ROMs and
+        // logs, any case: History, history ...), and its definitions/ only when the zip has none
+        // (an older zip, or a car on Internal definitions): then the R36S's own copy stays.
+        QStringList keep = { "export", "import" };
+        if (!zipDefs)
+            keep << "definitions";
         for (const QString &d : QDir(dir).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
             if (d.compare("History", Qt::CaseInsensitive) == 0)
                 keep << d;
@@ -1076,19 +1142,33 @@ bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes,
             break;
         }
 
-    // What the other side needs that isn't here (definitions travel on their own)
+    // What the car needs that isn't here
     TmCar c;
+    if (notes && zipDefs)
+        *notes << QString("Custom definitions came with the zip (%1 file%2).").arg(zipDefFiles).arg(zipDefFiles == 1 ? "" : "s");
     if (notes && loadCar(car, c))
     {
         if (c.loggerSource != "default" && !QFileInfo::exists(loggerPath(c)))
             *notes << "Logger file not found here: " + (c.loggerName.isEmpty() ? c.loggerFile : c.loggerName)
-                      + " - send it with the Definitions transfer.";
+                      + (c.loggerSource == "own" ? " (Custom: Edit car > Add files, or send it in the car zip)."
+                                                  : " (Internal: put it in this unit's definitions/Romraider/Logger).");
         if (c.defFormat == "romraider")
             for (const QString &f : c.romraiderFiles)
                 if (!QFileInfo::exists(romraiderDir(c) + "/" + f))
-                    *notes << "RomRaider definition not found here: " + f + " - send it with the Definitions transfer.";
-        if (c.defSource == "own" && !QFileInfo::exists(dir + "/definitions"))
-            *notes << "This car uses its own copy of the definitions: send them with the Definitions transfer.";
+                    *notes << "RomRaider definition not found here: " + f
+                              + (c.defSource == "own" ? " (Custom: Edit car > Add files, or send it in the car zip)."
+                                                      : " (Internal: put it in this unit's definitions/Romraider).");
+        if (c.defSource == "own" && c.defFormat != "romraider")
+        {
+            int n = 0;
+            QDirIterator di(ecuflashDir(c), QStringList() << "*.xml" << "*.XML", QDir::Files, QDirIterator::Subdirectories);
+            while (di.hasNext()) { di.next(); n++; }
+            if (n == 0)
+                *notes << "This car uses Custom definitions, but it has none yet: send them in the car zip, "
+                          "or Edit car > Add files.";
+        }
+        for (const QString &d : duplicateDefinitions(ecuflashDir(c)))
+            *notes << "Two definitions with the same ID (FastECU may pick the wrong one): " + d;
         if (!c.protocol.isEmpty() && protocolId(c) < 0)
             *notes << "Protocol " + c.protocol + " is not in this FastECU's list: FastECU keeps its own setting.";
     }
