@@ -10902,7 +10902,7 @@ static QString r36sControlsHtml()
             { "Tab",            "-",                   "PC: the CSV viewer and 2D / 3D graph are their own windows; closing one only hides it, Tab brings it back. Their size is remembered" },
         } },
         { "Main page: logging and connection", {
-            { "Ctrl+L",         "Start",               "Record. Off: connect if needed + 6 boxes + CSV.  On: CSV on / off, boxes stay" },
+            { "Ctrl+L",         "Start",               "Record. Off: connect if needed + 6 boxes + CSV.  Boxes only: CSV on.  Recording: all off, CSV saved" },
             { "Space",          "FN + Start",          "Logging. Off: connect if needed + 6 boxes (no CSV).  On: all off, CSV saved" },
             { "F3",             "FN + R1",             "Connect" },
             { "F4",             "FN + L1",             "Disconnect" },

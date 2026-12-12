@@ -34,6 +34,7 @@ win32 {
 }
 unix {
     LIBS += -lcrypto
+    QMAKE_LFLAGS += -rdynamic   # R36S: function names in the crash note (main.cpp)
     SOURCES += \
     serial_port/J2534_linux.cpp
     HEADERS += \

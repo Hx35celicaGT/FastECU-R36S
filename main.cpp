@@ -4,9 +4,71 @@
 #include <QApplication>
 #include <QTimer>      // R36S: open a ROM given on the command line
 #include <QFileInfo>
+ 
+#ifdef Q_OS_LINUX
+// R36S: crash note. When FastECU crashes it writes the chain of functions that led there to
+// stderr, which the R36S launcher puts at the end of fastecu-debug.log (part of the report zip).
+// Only plain write() / backtrace in the handler: nothing that can lock or allocate.
+#include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
+#include <cstring>
+ 
+static void r36sCrashWrite(const char *s)
+{
+    ssize_t r = write(STDERR_FILENO, s, strlen(s));
+    (void)r;
+}
+ 
+static void r36sCrashHex(unsigned long v)
+{
+    char buf[19] = "0x";
+    char tmp[16];
+    int n = 0;
+    do { tmp[n++] = "0123456789abcdef"[v & 0xf]; v >>= 4; } while (v && n < 16);
+    for (int i = 0; i < n; i++)
+        buf[2 + i] = tmp[n - 1 - i];
+    buf[2 + n] = 0;
+    r36sCrashWrite(buf);
+}
+ 
+static void r36sCrashHandler(int sig, siginfo_t *info, void *)
+{
+    const char *name = sig == SIGSEGV ? "SIGSEGV (bad memory access)" : sig == SIGABRT ? "SIGABRT (abort)"
+                     : sig == SIGBUS ? "SIGBUS" : sig == SIGFPE ? "SIGFPE" : sig == SIGILL ? "SIGILL" : "signal";
+    r36sCrashWrite("\n=== FastECU CRASH: ");
+    r36sCrashWrite(name);
+    r36sCrashWrite(", address ");
+    r36sCrashHex(info ? (unsigned long)info->si_addr : 0);
+    r36sCrashWrite("\nBuilt " __DATE__ " " __TIME__ ". Functions, newest first:\n");
+    void *frames[48];
+    int count = backtrace(frames, 48);
+    backtrace_symbols_fd(frames, count, STDERR_FILENO);
+    r36sCrashWrite("=== end of crash note\n");
+    signal(sig, SIG_DFL);   // then crash as before (exit code 139 for SIGSEGV)
+    raise(sig);
+}
+ 
+static void r36sInstallCrashNote()
+{
+    void *warm[2];
+    backtrace(warm, 2);     // loads what backtrace needs now, not inside the crash handler
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = r36sCrashHandler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    const int sigs[] = { SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL };
+    for (int s : sigs)
+        sigaction(s, &sa, nullptr);
+}
+#endif
 
 int main(int argc, char *argv[])
 {
+#ifdef Q_OS_LINUX
+    r36sInstallCrashNote();   // R36S: crash note in fastecu-debug.log
+#endif
     bool debug_console = false;
 
     QCommandLineParser cmdParser;

@@ -170,7 +170,8 @@ void MainWindow::menu_action_triggered(QString action)
         interpolate_value(action);
     // R36S: play / record (changed 2026-12-12: record = gauges + CSV, R36S Start = record)
     //   Logging (play, Space; R36S FN+Start)       off -> connect if needed + 6 boxes;        on -> all off, CSV saved
-    //   Log to file (record, Ctrl+L; R36S Start)   off -> connect if needed + 6 boxes + CSV;  on -> CSV on / off, boxes stay
+    //   Log to file (record, Ctrl+L; R36S Start)   off -> connect if needed + 6 boxes + CSV;
+    //                                              6 boxes only -> CSV on;  recording -> all off, CSV saved (2026-12-12 b)
     // Qt has already flipped the tick of the item pressed; logging_state is still the old state.
     if (action == "toggle_realtime")
     {
@@ -194,10 +195,16 @@ void MainWindow::menu_action_triggered(QString action)
             if (!logparams_poll_timer->isActive())   // Connect failed / was cancelled
                 r36sLoggingOff();
         }
+        else if (write_datalog_to_file)   // R36S: recording: Start again = all off, CSV saved
+        {
+            set_realtime_state(false);
+            toggle_realtime();
+            r36sLoggingOff();
+        }
         else
-            toggle_log_to_file();
+            toggle_log_to_file();         // R36S: 6 boxes only: Start adds the CSV
     }
-
+ 
     // ECU MENU
     if (action == "connect_to_ecu")
         connect_to_ecu();
