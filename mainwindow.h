@@ -254,6 +254,15 @@ private:
     uint16_t logparams_poll_timer_timeout = 10;
     bool logparams_read_active = false;
     bool r36sDisconnectRequested = false;   // R36S: Disconnect pressed during a log read: done after the read
+    bool r36sConnectRequested = false;      // R36S: Connect pressed during a log read: done after the read
+    void r36sLoggingOff();                  // R36S: Logging off / not started: untick Logging and Log to file
+    bool r36sTactrixGone();                 // R36S: the connected Tactrix / cable was unplugged (its /dev file is gone)
+    void r36sHandleTactrixGone();           // R36S: if so, disconnect the normal way (status red, CSV saved)
+    qint64 r36sLastEcuDataMs = 0;           // R36S: time of the last logging reply from the ECU (0 = not logging)
+    bool r36sEcuQuietShown = false;         // R36S: the yellow "ECU not answering" notice is showing
+    bool r36sResendRequested = false;       // R36S: ask the ECU for the logging values again after this read
+    qint64 r36sLastResendMs = 0;            // R36S: when that was last asked (every 3 s while yellow)
+    void r36sCheckEcuSilent();              // R36S: no logging reply for 3 s: yellow notice only, nothing stops
 
     QElapsedTimer *log_speed_timer;
 

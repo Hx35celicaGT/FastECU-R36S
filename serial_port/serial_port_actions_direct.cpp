@@ -530,6 +530,16 @@ QString SerialPortActionsDirect::open_serial_port()
             reset_connection();
         }
     }
+    #if defined Q_OS_UNIX
+    // R36S: an OpenPort that failed the J2534 check is still a Tactrix. Opening it as a plain
+    // K-line serial cable can never reach the ECU (no LED flash, 5 s echo waits, no message)
+    // and left the Tactrix stuck until it was replugged. Report "not opened" instead.
+    if (!use_openport2_adapter && is_j2534 == "OpenPort 2.0")
+    {
+        emit LOG_D("Tactrix did not answer, not trying it as a plain serial cable", true, true);
+        return QString();
+    }
+#endif
     if (!use_openport2_adapter && openedSerialPort != serial_port)
     {
         emit LOG_D("Testing serial interface, please wait...", true, true);

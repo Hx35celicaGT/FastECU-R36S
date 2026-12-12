@@ -130,7 +130,7 @@ QString r36sUndoRestore(FileActions::EcuCalDefStructure **defs, int count)
 
 void MainWindow::menu_action_triggered(QString action)
 {
-        // R36S: ignore Logging/CSV/Connect/Disconnect during a ROM read/write, and Start while the CSV records
+        // R36S: ignore Logging/CSV/Connect/Disconnect during a ROM read/write
     if (r36sGuardAction(this, ui->menubar, action, logging_state, write_datalog_to_file))
         return;
     // FILE MENU
@@ -168,10 +168,35 @@ void MainWindow::menu_action_triggered(QString action)
         set_value();
     if (action == "interpolate_horizontal" || action == "interpolate_vertical" || action == "interpolate_bidirectional")
         interpolate_value(action);
+    // R36S: play / record (changed 2026-12-12: record = gauges + CSV, R36S Start = record)
+    //   Logging (play, Space; R36S FN+Start)       off -> connect if needed + 6 boxes;        on -> all off, CSV saved
+    //   Log to file (record, Ctrl+L; R36S Start)   off -> connect if needed + 6 boxes + CSV;  on -> CSV on / off, boxes stay
+    // Qt has already flipped the tick of the item pressed; logging_state is still the old state.
     if (action == "toggle_realtime")
+    {
+        if (!logging_state)
+        {
+            r36sSetMenuChecked(ui->menubar, "Log to file", false);
+            write_datalog_to_file = false;
+        }
         toggle_realtime();
+        if (!logparams_poll_timer->isActive())   // off now, or Connect failed / was cancelled
+            r36sLoggingOff();
+    }
     if (action == "log_to_file")
-        toggle_log_to_file();
+    {
+        if (!logging_state)
+        {
+            r36sSetMenuChecked(ui->menubar, "Log to file", true);
+            write_datalog_to_file = true;
+            set_realtime_state(true);
+            toggle_realtime();
+            if (!logparams_poll_timer->isActive())   // Connect failed / was cancelled
+                r36sLoggingOff();
+        }
+        else
+            toggle_log_to_file();
+    }
 
     // ECU MENU
     if (action == "connect_to_ecu")
@@ -856,34 +881,86 @@ void MainWindow::copy_value()
 }
 int MainWindow::connect_to_ecu()
 {
-    ecuid.clear();
-    ecu_init_complete = false;
-    set_status_bar_label(false, false, "");
-    serial->reset_connection();
-
-    qDebug() << "Opening interface, please wait...";
-    open_serial_port();
-    if (serial->is_serial_port_open())
+    // R36S: a failed Connect always says why and offers Try again (Y) or Cancel (B): either no
+    // Tactrix / Tactrix not answering, or Tactrix OK but no ECU. Before, an ECU that did not
+    // answer went back to red with no message and still counted as connected for Logging.
+    // Try again runs Refresh first, which also picks the Tactrix port by itself.
+ 
+    // R36S: Connect pressed while Logging is still on (e.g. the Tactrix was pulled out while
+    // logging). The log poll timer kept reading during Connect and took the Tactrix's answers,
+    // so every try failed. Like Disconnect: let a running log read finish first, then stop
+    // Logging the normal way (CSV closed, 6 boxes hidden), then connect.
+    if (logparams_read_active)
     {
-        serial_port_list->setDisabled(true);
-        refresh_serial_port_list->setDisabled(true);
-        qDebug() << "Initialising ECU, please wait...";
-        int loopcount = 0;
-        while (!ecu_init_complete && loopcount < 5)
-        {
-            ecu_init();
-            delay(500);
-            loopcount++;
-        }
-        if (!ecu_init_complete)
-            disconnect_from_ecu();
-    }
-    else
-    {
-        QMessageBox::warning(this, tr("Serial port"), "Could not open interface!");
+        r36sConnectRequested = true;
+        qDebug() << "Connect requested, waiting for the current log read";
         return STATUS_ERROR;
     }
-    return STATUS_SUCCESS;
+    if (logging_state && logparams_poll_timer->isActive())
+    {
+        qDebug() << "Connect: Logging still on, stopping it first";
+        set_realtime_state(false);
+        toggle_realtime();
+        delay(300);
+    }
+    logparams_poll_timer->stop();
+ 
+    for (;;)
+    {
+        ecuid.clear();
+        ecu_init_complete = false;
+        set_status_bar_label(false, false, "");
+        serial->reset_connection();
+ 
+        qDebug() << "Opening interface, please wait...";
+        open_serial_port();
+        QString problem;
+        if (serial->is_serial_port_open())
+        {
+            serial_port_list->setDisabled(true);
+            refresh_serial_port_list->setDisabled(true);
+            qDebug() << "Initialising ECU, please wait...";
+            int loopcount = 0;
+            while (!ecu_init_complete && loopcount < 5)
+            {
+                ecu_init();
+                delay(500);
+                loopcount++;
+            }
+            if (ecu_init_complete)
+            {
+                // R36S: from the first good Connect on, look once a second for an unplugged Tactrix
+                static QTimer *r36sPlugCheck = nullptr;
+                if (!r36sPlugCheck)
+                {
+                    r36sPlugCheck = new QTimer(this);
+                    r36sPlugCheck->setInterval(1000);
+                    connect(r36sPlugCheck, &QTimer::timeout, this, [this]() { r36sHandleTactrixGone(); r36sCheckEcuSilent(); });
+                    r36sPlugCheck->start();
+                }
+                return STATUS_SUCCESS;
+            }
+            disconnect_from_ecu();
+            problem = "The Tactrix answered, but the ECU did not.\n\n"
+                      "Check the key is ON and the cable is in the OBD port.";
+        }
+        else
+        {
+            problem = "The Tactrix is not found or is not answering.\n\n"
+                      "Check it is plugged in. If it was just plugged in or pulled out,\n"
+                      "unplug it, wait 2 seconds and plug it back in.";
+        }
+ 
+        qDebug() << "Connect failed:" << problem.section('\n', 0, 0);
+        QMessageBox box(QMessageBox::Warning, tr("Connect"), problem, QMessageBox::NoButton, this);
+        QPushButton *again = box.addButton("Try again (Y)", QMessageBox::AcceptRole);
+        box.addButton("Cancel (B)", QMessageBox::RejectRole);
+        box.setDefaultButton(again);
+        box.exec();
+        if (box.clickedButton() != again)
+            return STATUS_ERROR;
+        check_serial_ports();   // Refresh: finds the Tactrix again, also under a new port name
+    }
 }
 void MainWindow::disconnect_from_ecu()
 {
@@ -920,6 +997,8 @@ void MainWindow::disconnect_from_ecu()
 
     serial_port_list->setEnabled(true);
     refresh_serial_port_list->setEnabled(true);
+ 
+    r36sEcuQuietShown = false;   // R36S: the red status above replaces the yellow notice
 }
 
 void MainWindow::ecu_definition_manager()
@@ -992,6 +1071,90 @@ void MainWindow::set_realtime_state(bool state)
     }
 }
 
+// R36S: Logging did not start (Connect failed or cancelled) or was turned off: make sure
+// nothing is left ticked or armed, so the next Start / FN+Start starts from a clean "off".
+void MainWindow::r36sLoggingOff()
+{
+    logging_state = false;
+    set_realtime_state(false);
+    r36sSetMenuChecked(ui->menubar, "Log to file", false);
+    write_datalog_to_file = false;
+    r36sShowCsvState(this, false, false);
+}
+ 
+// R36S: true when the Tactrix (or cable) of the current connection was unplugged. Linux removes
+// its /dev file at once, even while FastECU still holds it open (a replug then comes back under
+// a new name, e.g. ttyACM1), so the old file staying gone is a sure sign.
+bool MainWindow::r36sTactrixGone()
+{
+#if defined Q_OS_UNIX
+    if (!ecu_init_complete)
+        return false;
+    const QString port = serial->get_serial_port();
+    return port.startsWith("/dev/") && !QFileInfo::exists(port);
+#else
+    return false;
+#endif
+}
+ 
+// R36S: the Tactrix was unplugged while connected: disconnect the normal way, so the status box
+// turns red, Logging stops and the CSV is saved, and the next Start / Connect starts clean.
+// disconnect_from_ecu() waits for a log read in progress by itself.
+void MainWindow::r36sHandleTactrixGone()
+{
+    if (!r36sTactrixGone())
+        return;
+    qDebug() << "Tactrix unplugged, disconnecting";
+    disconnect_from_ecu();
+}
+ 
+// R36S: notice only. No logging reply for 3 s (ECU relay dropped after key off, or the ECU
+// restarting at key on): the status box turns yellow "ECU not answering". Nothing stops: Logging,
+// the gauges and the CSV carry on, the connection stays. When a reply comes again it goes back to
+// green (read_log_serial_data). Called once a second.
+void MainWindow::r36sCheckEcuSilent()
+{
+    if (!(logging_state && logparams_poll_timer->isActive() && ecu_init_complete))
+    {
+        r36sLastEcuDataMs = 0;
+        r36sResendRequested = false;
+                if (r36sEcuQuietShown)   // Logging turned off while the notice showed: back to the plain status
+        {
+            r36sEcuQuietShown = false;
+            if (ecu_init_complete)
+                set_status_bar_label(true, true, ecuid);
+        }
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // R36S: while a window is open (Logger Setup, a message...) logging replies are not read,
+    // so that time does not count as ECU silence: start counting again after it closes.
+    if (r36sLastEcuDataMs == 0 || QApplication::activeModalWidget())
+    {
+        r36sLastEcuDataMs = now;   // Logging just started, or a window is open: count from here
+        return;
+    }
+    if (now - r36sLastEcuDataMs < 3000)
+        return;
+    if (!r36sEcuQuietShown)
+    {
+        qDebug() << "ECU not answering for 3 s while logging (notice only, still connected)";
+        r36sEcuQuietShown = true;
+        r36sLastResendMs = now;
+        status_bar_connection_label->setStyleSheet("QLabel { background-color : yellow; color : black; }");
+        status_bar_connection_label->setText("FastECU | ECU not answering | ECU ID: " + ecuid);
+        return;
+    }
+    // R36S: still quiet: ask again every 3 s. The ECU only streams after it is asked (A8), so
+    // after the OBD plug was out or the ECU restarted (key on) it stays quiet until asked again.
+    // Sent by read_log_serial_data() once its read is done, not in the middle of it.
+    if (now - r36sLastResendMs >= 3000)
+    {
+        r36sLastResendMs = now;
+        r36sResendRequested = true;
+    }
+}
+
 // R36S: defined in log_operations_ssm.cpp
 void r36sApplyLogSetup(FileActions::LogValuesStructure *lv, const QString &protocol, const QString &ecuid);
 void r36sResetMinMax();
@@ -1025,7 +1188,7 @@ void MainWindow::toggle_realtime()
         {
             if (connect_to_ecu())
             {
-                QMessageBox::information(this, tr("ECU connection"), "Unable to connect to ECU");
+                // R36S: connect_to_ecu() already showed why it failed
                 logger->setChecked(false);
                 return;
             }

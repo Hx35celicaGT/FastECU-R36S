@@ -221,18 +221,27 @@ long J2534::PassThruOpen(const void *pName, unsigned long *pDeviceID)
     pDeviceID = 0;
     emit LOG_D("Open J2534 device " + name + " with ID: " + QString::number(*devID), true, true);
 
-    output = "ata\r\n";
-    emit LOG_D("Send data: " + parseMessageToHex(output), true, true);
-    write_serial_data(output);
-    received = read_serial_data(7, 50);
-    emit LOG_D("Result check against " + check_result + ": " + parseMessageToHex(received), true, true);
-    if (received.startsWith(check_result))
+    // R36S: right after a plug-in, or after a failed try, the Tactrix can miss the first "ata"
+    // or answer late. One try with 50 ms made Connect fail with no message (R36S 2026-12-11).
+    // Up to 3 tries, stale bytes thrown away first, 200 ms to answer.
+    for (int attempt = 1; attempt <= 3; attempt++)
     {
-        emit LOG_D("Result check OK", true, true);
-        result = STATUS_NOERROR;
+        serial->clear(QSerialPort::Input);
+        rx_buf.clear();
+        output = "ata\r\n";
+        emit LOG_D("Send data: " + parseMessageToHex(output), true, true);
+        write_serial_data(output);
+        received = read_serial_data(7, 200);
+        emit LOG_D("Result check against " + check_result + ": " + parseMessageToHex(received), true, true);
+        if (received.startsWith(check_result))
+        {
+            emit LOG_D("Result check OK", true, true);
+            result = STATUS_NOERROR;
+            break;
+        }
+        emit LOG_D("Result check failed, try " + QString::number(attempt) + " of 3", true, true);
+        delay(300);
     }
-    else
-        emit LOG_D("Result check failed, not maybe an j2534 interface!", true, true);
 
     return result;
 }

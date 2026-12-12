@@ -1145,6 +1145,22 @@ void MainWindow::check_serial_ports()
             serial_port_list->setCurrentIndex(index);
         index++;
     }
+    // R36S: pick the Tactrix by itself when the old choice is gone (it came back under a new
+    // name, e.g. ttyACM1) or was a built-in ttyS port (FastECU started without the Tactrix).
+    // A USB serial cable the user chose (ttyUSB..) stays chosen.
+    QString current_port = serial_port_list->currentText();
+    if (!current_port.contains("OpenPort")
+        && (!serial_ports.contains(prev_serial_port) || current_port.startsWith("ttyS")))
+    {
+        for (int i = 0; i < serial_port_list->count(); i++)
+        {
+            if (serial_port_list->itemText(i).contains("OpenPort"))
+            {
+                serial_port_list->setCurrentIndex(i);
+                break;
+            }
+        }
+    }
 
     //emit LOG_D("Start serial and ssm poll timers";
     //serial_poll_timer->start();
@@ -2243,6 +2259,7 @@ void MainWindow::close_app()
 // R36S: pick display / log / switch values (saved to FastECU-Files/log_setup.txt)
 bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, const QString &protocol, const QString &ecuid, int tab);
 void r36sResetMinMax();
+void r36sSetMenuChecked(QMenuBar *bar, const QString &text, bool checked);
 
 void MainWindow::change_gauge_values()
 {
@@ -2254,10 +2271,23 @@ void MainWindow::change_digital_values()
     if (r36sLogSetupDialog(this, logValues, protocol, ecuid, 0))
     {
         update_logboxes(protocol);
-        if (logging_state)
+        // R36S: (2026-12-12) a new A8 request while the ECU still streams the old list was ignored,
+        // so the boxes froze until Logging was restarted by hand. Restart it here the normal way:
+        // stop (A8 00, CSV saved), then start with the new list. A running CSV goes on in a new
+        // file, because its columns changed.
+        if (logging_state && logparams_poll_timer->isActive())
         {
-            log_ssm_values();   // ask the ECU for the new list of values
-            delay(300);         // let the old list's replies pass
+            const bool csv = write_datalog_to_file;
+            set_realtime_state(false);
+            toggle_realtime();
+            delay(300);          // let the old list's last replies pass
+            if (csv)
+            {
+                r36sSetMenuChecked(ui->menubar, "Log to file", true);
+                write_datalog_to_file = true;
+            }
+            set_realtime_state(true);
+            toggle_realtime();
             r36sResetMinMax();
         }
     }

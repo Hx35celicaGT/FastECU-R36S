@@ -68,7 +68,7 @@ const std::map<int, Mapping> kButtonMap = {
     { BTN_TL2,        { Action::Key,         KEY_KPMINUS, true } },       // L2: Ctrl+-  fine step down
     { BTN_TR2,        { Action::Key,         KEY_KPPLUS,  true } },       // R2: Ctrl++  fine step up
     { BTN_SELECT,     { Action::Key,         KEY_SPACE } },               // toggle checkbox/button
-    { BTN_START,      { Action::Key,         KEY_SPACE, false, true } },  // Space: Logging = 6 boxes on/off
+    { BTN_START,      { Action::Key,         KEY_L,     true,  true } },  // Ctrl+L: Record = 6 boxes + CSV (2026-12-12)
     { BTN_THUMBL,     { Action::MouseLeft,   0 } },                       // L3 click
     { BTN_THUMBR,     { Action::MouseMiddle, 0 } },                       // R3 click
     { BTN_DPAD_UP,    { Action::Key,         KEY_UP } },
@@ -79,7 +79,7 @@ const std::map<int, Mapping> kButtonMap = {
 
 // Buttons while FN is held (buttons not listed here do nothing while FN is held)
 const std::map<int, Mapping> kFnMap = {
-    { BTN_START,      { Action::Key, KEY_L,       true,  true } },   // Ctrl+L: Log to file (CSV) on/off
+    { BTN_START,      { Action::Key, KEY_SPACE,   false, true } },   // Space: Logging = 6 boxes only (2026-12-12)
     { BTN_TR2,        { Action::Key, KEY_KPPLUS } },                 // +  coarse step up
     { BTN_TL2,        { Action::Key, KEY_KPMINUS } },                // -  coarse step down
     { BTN_EAST,       { Action::Key, KEY_S,       false, true } },   // A: S      Set value

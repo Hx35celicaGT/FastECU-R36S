@@ -2174,16 +2174,6 @@ void r36sSetMenuChecked(QMenuBar *bar, const QString &text, bool checked)
                 action->setChecked(checked);
 }
 
-static bool r36sMenuChecked(QMenuBar *bar, const QString &text)
-{
-    if (!bar)
-        return false;
-    for (QMenu *menu : bar->findChildren<QMenu*>())
-        for (QAction *action : menu->actions())
-            if (!action->isSeparator() && !action->menu() && action->text() == text)
-                return action->isChecked();
-    return false;
-}
 
 // R36S: CSV box in the status bar, right after the yellow/green/red connection box.
 //   recording -> green "Logging CSV"   armed (Log to file on, Logging off) -> grey "CSV ready"   else hidden
@@ -2222,7 +2212,6 @@ bool r36sEcuBusy = false;
 
 // R36S: called first in menu_action_triggered. Returns true when the action must be ignored:
 //  - Logging, Log to file, Connect and Disconnect do nothing while a ROM read/write runs
-//  - Start (Logging off) does nothing while the CSV is recording: stop the CSV first (FN+Start)
 bool r36sGuardAction(QMainWindow *win, QMenuBar *bar, const QString &action, bool loggingState, bool writeCsv)
 {
     if (r36sEcuBusy && (action == "toggle_realtime" || action == "log_to_file" ||
@@ -2233,20 +2222,9 @@ bool r36sGuardAction(QMainWindow *win, QMenuBar *bar, const QString &action, boo
         if (action == "log_to_file")     r36sSetMenuChecked(bar, "Log to file", writeCsv);
         return true;
     }
-    if (action == "toggle_realtime" && loggingState && writeCsv && !r36sMenuChecked(bar, "Logging"))
-    {
-        r36sSetMenuChecked(bar, "Logging", true);
-        QLabel *label = win ? win->statusBar()->findChild<QLabel*>("r36sCsvLabel") : nullptr;
-        if (label)
-        {
-            label->setText("Stop CSV first (FN+Start)");
-            QTimer::singleShot(2000, label, [label]() {
-                if (label->property("r36s_state").toInt() == 2)
-                    label->setText("Logging CSV");
-            });
-        }
-        return true;
-    }
+    // R36S: (2026-12-11) Start while the CSV records now stops everything, CSV saved, so the
+    // old "Stop CSV first (FN+Start)" rule is gone. See menu_action_triggered.
+    Q_UNUSED(win);
     return false;
 }
 
@@ -2534,6 +2512,10 @@ static bool r36sSetupLinesReplace(const QString &kind, const QStringList &values
 static const QString R36S_VIEW_NOTE = "# CSV viewer quick views (Edit > Quick views..., FN+Y)";
 static const QString R36S_HIDE_NOTE = "# CSV viewer: values hidden from the list (Edit > View values)";
 // ===== end R36S other lines of log_setup.txt =====
+// R36S: the CSV viewer's quick view on screen (defined with the viewer, further down):
+// saved before Save setup / Open setup, and shown again as the opened setup has it.
+static void r36sCsvViewSaveNow();
+static void r36sCsvViewsReloaded();
 
 // ===== R36S: save / open log setups (FastECU-Files/log_setups) =====
 // A setup holds the display / log / switch / warn / math lines of log_setup.txt.
@@ -3589,7 +3571,9 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
         QString path = r36sAskSetupName(&dlg, ecuid);
         if (path.isEmpty())
             return;
+        r36sCsvViewSaveNow();   // R36S: the CSV viewer's quick view on screen goes in as it is now
         if (r36sWriteSetupFile(path, ecuid, display, logged, switches, warns, maths))
+
         {
             r36sLastSetup = QFileInfo(path).fileName();
             QMessageBox::information(&dlg, "Save log setup", "Saved " + QFileInfo(path).fileName());
@@ -3601,9 +3585,12 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
         QString path = r36sAskSetupFile(&dlg, ecuid);
         if (path.isEmpty())
             return;
+        r36sCsvViewSaveNow();   // R36S: the CSV viewer's quick view on screen is saved first
         if (r36sLoadSetupFile(&dlg, lv, protocol, path))
         {
             loadedSetup = true;   // log_setup.txt now holds the opened setup
+            r36sCsvViewsReloaded();   // R36S: the CSV viewer shows the opened setup's quick view
+ 
             reopenTab = tabs->currentIndex();   // keep Logger Setup open, showing the opened setup
             dlg.accept();
         }
@@ -3794,7 +3781,30 @@ void MainWindow::ssm_kline_init()
     if (!ecu_init_started)
     {
         ecu_init_started = true;
-
+ 
+        // R36S: the Tactrix USB was pulled while logging: the stop request (A8 00) never reached the
+        // ECU, so it was still streaming logging replies when Connect ran, and the init read took a
+        // piece of one as the init reply (ECU ID 5563006822 / 682200F9, gauges lost, resume-pc.log
+        // 14:23:52 / 14:24:51). Ask it to stop first and throw away what is still coming in.
+        output.clear();
+        output.append((uint8_t)0xA8);
+        output.append((uint8_t)0x00);
+        output.append((uint8_t)0x00);
+        output.append((uint8_t)0x00);
+        output.append((uint8_t)0x07);
+        serial->write_serial_data_echo_check(add_ssm_header(output, false));
+        delay(200);
+        int r36sFlushed = 0;
+        for (int i = 0; i < 10; i++)
+        {
+            QByteArray junk = serial->read_serial_data(50);
+            if (junk.isEmpty())
+                break;
+            r36sFlushed += junk.length();
+        }
+        if (r36sFlushed)
+            emit LOG_D("K-Line SSM init: threw away " + QString::number(r36sFlushed) + " bytes the ECU was still sending", true, true);
+ 
         emit LOG_D("K-Line SSM init with BF", true, true);
         output.clear();
         output.append((uint8_t)0xBF);
@@ -3841,8 +3851,11 @@ void MainWindow::ssm_kline_init()
             loopcount++;
         }
         if (received.length() < 4)
+        {
+            ecu_init_started = false;   // R36S: nothing came: the next try sends BF again
             return;
-
+        }
+ 
         emit LOG_D("SSM Init response header received", true, true);
         loopcount = 0;
         while (received.length() < (uint8_t)received.at(3) + 5 && loopcount < 10)
@@ -3851,9 +3864,22 @@ void MainWindow::ssm_kline_init()
             loopcount++;
         }
         if (received.length() < (uint8_t)received.at(3) + 5)
+        {
+            ecu_init_started = false;   // R36S: reply cut short: the next try sends BF again
             return;
-
+        }
+ 
         emit LOG_D("ECU INIT length: " + QString::number((uint8_t)received.at(3)) + " " + QString::number(received.length()), true, true);
+        // R36S: only a real init reply counts: 80 f0 10 LL ff, with the ECU ID and the list of
+        // supported values (LL is 105 on the Forester; a reply under 40 bytes can't hold them).
+        // Anything else (an empty read, a piece of a logging reply) is tried again.
+        if (received.length() < 5 || (uint8_t)received.at(0) != 0x80 || (uint8_t)received.at(1) != 0xf0
+                || (uint8_t)received.at(2) != 0x10 || (uint8_t)received.at(4) != 0xff || (uint8_t)received.at(3) < 40)
+        {
+            emit LOG_D("K-Line SSM init: that was not an init reply, trying again", true, true);
+            ecu_init_started = false;
+            return;
+        }
         if (received.length() >= (uint8_t)received.at(3) + 5)
         {
             ecu_init_complete = true;
@@ -4049,6 +4075,19 @@ void MainWindow::read_log_serial_data()
         {
             received.remove(0, 5);
             received.remove(received.length() - 1, 1);
+            r36sLastEcuDataMs = QDateTime::currentMSecsSinceEpoch();   // R36S: the ECU answers (quiet check)
+            if (r36sEcuQuietShown)   // R36S: answering again after the yellow notice: back to green
+            {
+                r36sEcuQuietShown = false;
+                qDebug() << "ECU answering again";
+                set_status_bar_label(true, true, ecuid);
+                if (datalog_file_open)   // R36S: a recording CSV goes on in a new file (next row opens it)
+                {
+                    datalog_file_open = false;
+                    datalog_file.close();
+                }
+                r36sResetMinMax();
+            }
             parse_log_params(received, protocol);
             //emit LOG_D("Log params data:" << parse_message_to_hex(received), true, true);
         }
@@ -4066,6 +4105,22 @@ logparams_read_active = false;
         {
             r36sDisconnectRequested = false;
             disconnect_from_ecu();
+        }
+        // R36S: ECU quiet (yellow): ask it for the logging values again, now that the read is done
+        if (r36sResendRequested)
+        {
+            r36sResendRequested = false;
+            if (logging_state && ecu_init_complete)
+            {
+                qDebug() << "ECU quiet: asking for the logging values again";
+                log_ssm_values();
+            }
+        }
+        // R36S: Connect pressed during this read (Logging still on): same, now that the read is done
+        if (r36sConnectRequested)
+        {
+            r36sConnectRequested = false;
+            connect_to_ecu();
         }
     }
 }
@@ -6611,6 +6666,10 @@ struct R36SCsvTable
     double v1(int i) const { return useX() ? z.value(0).value(i) : z.value(i).value(0); }
 };
 static R36SCsvTable r36sCsvTable;
+// R36S: the table sent to each quick view this session (key = view name in lower case, "" = the
+// display values). r36sCsvTable is always the one on screen: it goes in here when you leave a view
+// and comes back when you return. Not saved: after a restart send the tables again (F8).
+static QHash<QString, R36SCsvTable> r36sCsvViewTables;
  
 struct R36SCsvPair { QString x, y; };     // log value names on the table's X and Y axis
  
@@ -6901,8 +6960,10 @@ static bool r36sQuickViewFind(const QString &name, R36SQuickView &out)
 // Edit > Quick views...: Open / Save current as new / Replace with current / Rename / Delete.
 // current = the graphs on screen now, tableOn = the table view is on, active = the view in use.
 // Changes are saved straight away. Returns the view to open ("" = none).
+// R36S: active follows a rename of the view on screen ("" if it was deleted); renamed lists every
+// rename / delete (old -> new name in lower case, new "" = deleted), so its table can follow.
 static QString r36sCsvQuickViewsWindow(QWidget *parent, const QList<QPair<QString, R36SCsvPick> > &current,
-                                       bool tableOn, const QString &active)
+                                       bool tableOn, QString &active, QList<QPair<QString, QString> > &renamed)
 {
     QList<R36SQuickView> views = r36sQuickViews();
     QString open;
@@ -6910,7 +6971,7 @@ static QString r36sCsvQuickViewsWindow(QWidget *parent, const QList<QPair<QStrin
     dlg.setWindowTitle("Quick views");
     QVBoxLayout *lay = new QVBoxLayout(&dlg);
     QLabel *about = new QLabel("A quick view keeps which values are on which graph (side, colour) and whether the "
-                               "table view is on. FN+Y steps through them. They are saved with the log setup "
+                               "table view is on. FN+R1 steps through them; the one on screen is saved as you go.. They are saved with the log setup "
                                "(Logger Setup > Save setup), so each setup has its own.");
     about->setWordWrap(true);
     lay->addWidget(about);
@@ -7005,14 +7066,22 @@ static QString r36sCsvQuickViewsWindow(QWidget *parent, const QList<QPair<QStrin
         if (i < 0 || i >= views.size()) return;
         QString name = askName(views.at(i).name, i);
         if (name.isEmpty()) return;
+        const QString old = views.at(i).name;
         views[i].name = name;
+        renamed << qMakePair(old.toLower(), name.toLower());
+        if (old.compare(active, Qt::CaseInsensitive) == 0)
+            active = name;
         r36sQuickViewsSave(views);
         fill(i);
     });
     auto deleteAt = [&](int i) {
         if (i < 0 || i >= views.size()) return;
         if (!ask("Delete the quick view " + views.at(i).name + "?")) return;
+        const QString old = views.at(i).name;
         views.removeAt(i);
+        renamed << qMakePair(old.toLower(), QString());
+        if (old.compare(active, Qt::CaseInsensitive) == 0)
+            active.clear();
         r36sQuickViewsSave(views);
         fill(i);
     };
@@ -7716,6 +7785,8 @@ public:
     explicit R36SCsvViewer(QWidget *parent) : QWidget(parent)
     {
         setFocusPolicy(Qt::StrongFocus);
+        // R36S: save as you go: the quick view on screen is saved when FastECU quits
+        QObject::connect(qApp, &QCoreApplication::aboutToQuit, this, [this]() { saveView(); });
         QVBoxLayout *layout = new QVBoxLayout(this);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(0);
@@ -7811,6 +7882,66 @@ public:
     void showQuickViews() { openQuickViews(); }
     void showNextQuickView() { nextQuickView(); }    
 
+    // R36S: save as you go. The quick view on screen gets the graphs on screen and its table on / off
+    // written back (same as Replace with current) before anything that would lose them: the next
+    // quick view, Edit > Quick views..., closing the viewer, quitting FastECU, Save / Open setup.
+    // Values the view has that this log doesn't are kept. Nothing is saved on the display values.
+    void saveView()
+    {
+        if (viewName.isEmpty() || data().names.isEmpty())
+            return;
+        QList<R36SQuickView> views = r36sQuickViews();
+        for (R36SQuickView &v : views)
+        {
+            if (v.name.compare(viewName, Qt::CaseInsensitive) != 0)
+                continue;
+            QList<QPair<QString, R36SCsvPick> > picks = currentPicks();
+            if (picks.isEmpty())
+                return;                          // nothing on the graphs: keep what the view had
+            for (const QPair<QString, R36SCsvPick> &e : v.picks)
+            {
+                bool inLog = false;
+                for (const QString &n : data().names)
+                    if (n.compare(e.first, Qt::CaseInsensitive) == 0)
+                        inLog = true;
+                if (!inLog)
+                    picks << e;                  // not in this log: kept for the logs that have it
+            }
+            // table on / off as on screen; a view whose table hasn't been sent yet keeps its setting
+            const bool table = r36sCsvTable.valid() ? tableMode != 0 : v.table;
+            auto text = [](const QList<QPair<QString, R36SCsvPick> > &l) {
+                QStringList t;
+                for (const QPair<QString, R36SCsvPick> &e : l)
+                    t << QString("%1%2%3 %4").arg(e.second.graph).arg(QChar(e.second.side)).arg(e.second.color).arg(e.first.toLower());
+                t.sort();
+                return t.join(";");
+            };
+            if (table == v.table && text(picks) == text(v.picks))
+                return;                          // no change: nothing written
+            v.picks = picks;
+            v.table = table;
+            r36sQuickViewsSave(views);
+            return;
+        }
+    }
+ 
+    // R36S: Logger Setup > Open setup replaced the quick views: the view on screen is shown as the
+    // opened setup has it (not in that setup = back to the display values). Nothing is saved over it.
+    void viewsReloaded()
+    {
+        if (viewName.isEmpty())
+            return;
+        R36SQuickView qv;
+        if (!r36sQuickViewFind(viewName, qv))
+        {
+            applyQuickView(QString());
+            return;
+        }
+        r36sCsvPicks.clear();                    // the opened setup's graphs for this view
+        applyAssignments();
+        updateAll();
+    }
+
     // A live row arrived (called from r36sCsvLiveRow)
     void liveRowAdded(int dropped)
     {
@@ -7870,6 +8001,7 @@ protected:
 
     void hideEvent(QHideEvent *e) override
     {
+        saveView();                  // R36S: save as you go (PC: the viewer window closed / hidden)
         statusTimer->stop();
         QWidget::hideEvent(e);
     }
@@ -8116,7 +8248,11 @@ private:
     // Put a quick view on screen ("" = back to the display values)
     void applyQuickView(const QString &name)
     {
+        saveView();                                          // R36S: save as you go: the view being left
         tableByView.insert(viewName.toLower(), tableMode);   // the view being left keeps its table on / off
+        r36sCsvViewTables.insert(viewName.toLower(), r36sCsvTable);   // R36S: ... and its own table
+        r36sCsvTable = r36sCsvViewTables.value(name.toLower());       // the new view's table (none sent = none)
+        tCol0 = tRow0 = 0;
         pickMode = 0;
         viewName = name;
         r36sCsvPicks.clear();                    // the view decides the graphs; picks made after it still count
@@ -8155,7 +8291,35 @@ private:
     void openQuickViews()
     {
         pickMode = 0;
-        QString open = r36sCsvQuickViewsWindow(this, currentPicks(), tableMode != 0, viewName);
+        saveView();                              // R36S: the list starts from the view on screen as it is now
+        const QString before = viewName;
+        QList<QPair<QString, QString> > renamed;   // R36S: renamed / deleted in the window
+        QString open = r36sCsvQuickViewsWindow(this, currentPicks(), tableMode != 0, viewName, renamed);
+        for (const QPair<QString, QString> &r : renamed)
+        {
+            // R36S: a view's table and table on / off follow its new name (deleted: gone)
+            if (r36sCsvViewTables.contains(r.first))
+            {
+                R36SCsvTable t = r36sCsvViewTables.take(r.first);
+                if (!r.second.isEmpty())
+                    r36sCsvViewTables.insert(r.second, t);
+            }
+            if (tableByView.contains(r.first))
+            {
+                int m = tableByView.take(r.first);
+                if (!r.second.isEmpty())
+                    tableByView.insert(r.second, m);
+            }
+        }
+        if (!before.isEmpty() && viewName.isEmpty())
+        {
+            // R36S: the view on screen was deleted: back to the display values, with their table
+            r36sCsvTable = r36sCsvViewTables.value(QString());
+            tableMode = r36sCsvTable.valid() ? tableByView.value(QString(), 0) : 0;
+            tCol0 = tRow0 = 0;
+            r36sCsvPicks.clear();
+            applyAssignments();
+        }
         if (!open.isEmpty())
             applyQuickView(open);
         else
@@ -9122,6 +9286,17 @@ private:
 };
 
 static QPointer<R36SCsvViewer> r36sCsvViewer;
+// R36S: Logger Setup > Save setup / Open setup (declared near the top of the file)
+static void r36sCsvViewSaveNow()
+{
+    if (r36sCsvViewer)
+        r36sCsvViewer->saveView();
+}
+static void r36sCsvViewsReloaded()
+{
+    if (r36sCsvViewer)
+        r36sCsvViewer->viewsReloaded();
+}
 
 static QWidget *r36sCsvViewerCreate(QWidget *parent)
 {
@@ -10727,8 +10902,8 @@ static QString r36sControlsHtml()
             { "Tab",            "-",                   "PC: the CSV viewer and 2D / 3D graph are their own windows; closing one only hides it, Tab brings it back. Their size is remembered" },
         } },
         { "Main page: logging and connection", {
-            { "Space",          "Start",               "Logging on / off (the 6 boxes)" },
-            { "Ctrl+L",         "FN + Start",          "Log to file (CSV) on / off" },
+            { "Ctrl+L",         "Start",               "Record. Off: connect if needed + 6 boxes + CSV.  On: CSV on / off, boxes stay" },
+            { "Space",          "FN + Start",          "Logging. Off: connect if needed + 6 boxes (no CSV).  On: all off, CSV saved" },
             { "F3",             "FN + R1",             "Connect" },
             { "F4",             "FN + L1",             "Disconnect" },
         } },
