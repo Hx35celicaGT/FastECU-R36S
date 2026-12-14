@@ -7,10 +7,16 @@
 // nothing is blocked.
 // Part of FastECU-R36S (see CHANGES-R36S.md). Original FastECU: GPLv3.
 #pragma once
-
+ 
 #include <functional>
-
+ 
 class QMainWindow;
-
+class QWidget;
+ 
 // Call once from the MainWindow constructor. isRecording: true while a CSV is being written.
 void r36sRecordGuardInstall(QMainWindow *mainWindow, std::function<bool()> isRecording);
+ 
+// The red status bar flash on its own, for a button that checks before building a big window
+// (Logger Setup: building it took long enough on the R36S to hold up the logging read).
+void r36sRecordGuardWarn(QWidget *from);
+ 

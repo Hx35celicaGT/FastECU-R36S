@@ -2285,6 +2285,13 @@ void MainWindow::change_gauge_values()
 
 void MainWindow::change_digital_values()
 {
+    // R36S: while a CSV records, Logger Setup is not even built (building it held up the logging
+    // read on the R36S): the status bar flashes red instead (r36s_record_guard.h)
+    if (logging_state && write_datalog_to_file)
+    {
+        r36sRecordGuardWarn(this);
+        return;
+    }
     if (r36sLogSetupDialog(this, logValues, protocol, ecuid, 0))
     {
         update_logboxes(protocol);

@@ -1,7 +1,7 @@
 // R36S: recording guard (see r36s_record_guard.h)
 // Part of FastECU-R36S (see CHANGES-R36S.md). Original FastECU: GPLv3.
 #include "r36s_record_guard.h"
-
+ 
 #include <QApplication>
 #include <QDialog>
 #include <QEvent>
@@ -10,12 +10,12 @@
 #include <QPointer>
 #include <QStatusBar>
 #include <QTimer>
-
+ 
 namespace {
-
+ 
 const char *R36S_GUARD_TEXT = "Stop CSV recording to make changes";
 const char *R36S_GUARD_RED = "QStatusBar { background-color: #c00000; color: white; font-weight: bold; }";
-
+ 
 class R36sRecordGuard : public QObject
 {
 public:
@@ -25,7 +25,7 @@ public:
         flashTimer.setInterval(350);
         QObject::connect(&flashTimer, &QTimer::timeout, [this]() { flashStep(); });
     }
-
+ 
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override
     {
@@ -40,21 +40,22 @@ protected:
             return false;                                   // no CSV recording: open as usual
         // Close it as soon as its own wait starts (closing it inside this Show would leave its
         // exec() waiting on a hidden window). Its code sees a Cancel.
-        dlg->setWindowOpacity(0.0);                         // not seen while it closes
+        // This Show comes just before the window is put on the screen: DontShowOnScreen keeps it
+        // off (window opacity did not work on the R36S, the window flashed up).
+        dlg->setAttribute(Qt::WA_DontShowOnScreen, true);
         QTimer::singleShot(0, dlg, [dlg]() {
             dlg->reject();
-            dlg->setWindowOpacity(1.0);                     // a kept window shows normally next time
+            dlg->setAttribute(Qt::WA_DontShowOnScreen, false);   // a kept window shows normally next time
         });
-        warn(dlg);
+        warn(dlg->parentWidget() ? dlg->parentWidget()->window() : QApplication::activeWindow());
         return false;
     }
-
-private:
-    // Red flashes in the status bar of the window the button was pressed in (main window, CSV viewer)
-    void warn(QDialog *dlg)
+ 
+public:
+    // Red flashes in the status bar of window p (main window, CSV viewer), else the main window's
+    void warn(QWidget *p)
     {
         QStatusBar *target = nullptr;
-        QWidget *p = dlg->parentWidget() ? dlg->parentWidget()->window() : QApplication::activeWindow();
         if (QMainWindow *w = qobject_cast<QMainWindow *>(p))
             target = w->statusBar();
         if (!target && mainWindow)
@@ -73,7 +74,8 @@ private:
         bar->setStyleSheet(R36S_GUARD_RED);
         flashTimer.start();                                 // pressed again: starts over, no stacking
     }
-
+ 
+private:
     void flashStep()
     {
         if (!bar || --steps <= 0)
@@ -83,7 +85,7 @@ private:
         }
         bar->setStyleSheet((steps % 2) ? oldStyle : QString(R36S_GUARD_RED));
     }
-
+ 
     void stopFlash()
     {
         flashTimer.stop();
@@ -91,7 +93,7 @@ private:
             bar->setStyleSheet(oldStyle);
         bar = nullptr;
     }
-
+ 
     QPointer<QMainWindow> mainWindow;
     std::function<bool()> isRecording;
     QTimer flashTimer;
@@ -99,10 +101,20 @@ private:
     QString oldStyle;
     int steps = 0;
 };
-
+ 
+R36sRecordGuard *r36sGuard = nullptr;
+ 
 } // namespace
-
+ 
 void r36sRecordGuardInstall(QMainWindow *mainWindow, std::function<bool()> isRecording)
 {
-    qApp->installEventFilter(new R36sRecordGuard(mainWindow, isRecording));
+    r36sGuard = new R36sRecordGuard(mainWindow, isRecording);
+    qApp->installEventFilter(r36sGuard);
 }
+ 
+void r36sRecordGuardWarn(QWidget *from)
+{
+    if (r36sGuard)
+        r36sGuard->warn(from ? from->window() : QApplication::activeWindow());
+}
+ 
