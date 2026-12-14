@@ -10,6 +10,7 @@
 #include "er_defs.h"
 #include "er_link.h"
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -22,7 +23,7 @@
 #include <cstring>
 #include <unistd.h>
 
-static const char *VERSION = "0.1";
+static const char *VERSION = "0.2";
 
 // ================================================================ screen / progress
 class Ui
@@ -224,7 +225,9 @@ static Learned readLearned(Tactrix &t, const LoggerDefs &defs, const RomInfo &ro
     else
     {
         o << "Fine learning knock correction (degrees; negative = timing pulled)";
-        o << QString("rows = %1, columns = %2   (from %3)").arg(rom.rows.name, rom.cols.name, rom.binFile);
+        o << "rows = " + rom.rows.name.trimmed();
+        o << "columns = " + rom.cols.name.trimmed();
+        o << "labels from " + rom.binFile + "  (" + rom.binWhy + ")";
         QString h = QString("%1").arg("RPM \\ load", -11);
         QStringList csvHead;
         csvHead << "RPM/load";
@@ -257,7 +260,8 @@ static Learned readLearned(Tactrix &t, const LoggerDefs &defs, const RomInfo &ro
             L.csv << cl.join(",");
         }
         o << "";
-        o << QString("%1 of %2 cells not zero.").arg(nonzero).arg(rowsN * colsN)
+        o << (nonzero == 0 ? QString("All %1 cells are 0 (nothing learned).").arg(rowsN * colsN)
+                           : QString("%1 of %2 cells have learned a correction (not 0).").arg(nonzero).arg(rowsN * colsN))
              + (bad ? QString("  %1 cells marked ! have check words that do not match.").arg(bad) : QString());
     }
     if (haveStd && std3.size() == 3)
@@ -475,7 +479,11 @@ int main(int argc, char **argv)
     {
         QString rep;
         const QStringList found = Tactrix::findTactrix(&rep);
-        if (found.isEmpty()) { ui.fail("no Tactrix found (" + rep.simplified() + ")"); return 1; }
+        if (found.isEmpty())
+        {
+            ui.fail(rep.simplified().isEmpty() ? QString("no Tactrix found") : "no Tactrix found (" + rep.simplified() + ")");
+            return 1;
+        }
         port = found.first();
     }
     Tactrix t;
@@ -510,12 +518,53 @@ int main(int argc, char **argv)
     QStringList report;
     report << "ECU report  " + now << "";
     report << "ECU ID        " + ecuId;
-    report << "ROM ID        " + (rom.romId.isEmpty() ? QString("(no ROM definition found)") : rom.romId);
+    report << "ROM ID        " + (rom.romId.isEmpty() ? QString("(no ROM definition found)")
+                                                      : rom.romId + "  (in " + rom.binFile + ": " + rom.binWhy + ")");
     report << "Tactrix       " + port + (t.vbatt() > 0 ? QString(", battery %1 V").arg(t.vbatt(), 0, 'f', 2) : QString());
     report << "ecuReader     " + QString(VERSION);
     report << "Logger files  " + defs.loaded.join(", ");
     for (const QString &p : defs.problems) report << "  problem: " + p;
     if (!rom.problem.isEmpty()) report << "ROM problem   " + rom.problem;
+    report << "";
+    // FastECU's flash record: what is on the car, and since when it learns (a flash and a ROM read
+    // both reset the learned values)
+    {
+        const QList<FlashRecordLine> rec = readFlashRecord(car);
+        if (rec.isEmpty())
+            report << "Flash record  none yet (flash_history.txt: FastECU writes it at every flash and ROM read)";
+        else
+        {
+            int lastFlash = -1;
+            for (int i = rec.size() - 1; i >= 0 && lastFlash < 0; i--)
+                if (rec.at(i).what == "flash" && rec.at(i).result == "ok")
+                    lastFlash = i;
+            if (lastFlash >= 0)
+            {
+                const FlashRecordLine &f = rec.at(lastFlash);
+                QString check;
+                QFile rf(car + "/roms/" + f.file);
+                if (!f.md5.isEmpty() && f.md5 != "-" && rf.open(QIODevice::ReadOnly))
+                {
+                    const QString now = QString(QCryptographicHash::hash(rf.readAll(), QCryptographicHash::Md5).toHex());
+                    check = now == f.md5 ? "  (the file in roms/ is the same bytes)"
+                                         : "  (the file in roms/ is NOT the same bytes as flashed: checksums fixed, or edited since)";
+                }
+                else if (!QFileInfo::exists(car + "/roms/" + f.file))
+                    check = "  (not in roms/)";
+                report << "Last flash    " + f.date + "  " + f.file + check;
+                if (!f.ecuId.isEmpty() && f.ecuId != "?" && f.ecuId != ecuId)
+                    report << "              flashed to ECU " + f.ecuId + ", this ECU is " + ecuId + ": a different ECU!";
+            }
+            else
+                report << "Last flash    none in the record";
+            const FlashRecordLine &last = rec.last();
+            report << "Learning reset by the " + QString(last.what == "flash" ? "flash" : "ROM read") + " of " + last.date
+                      + (last.result == "ok" ? QString() : " (" + last.result + ")");
+            report << "Flash record  (newest last)";
+            for (int i = qMax(0, rec.size() - 5); i < rec.size(); i++)
+                report << "  " + rec.at(i).date + "  " + rec.at(i).what + "  " + rec.at(i).result + "  " + rec.at(i).file;
+        }
+    }
     report << "";
     if (learned)
     {
@@ -553,9 +602,11 @@ int main(int argc, char **argv)
             files++;
             QFile f(outDir + "/learned_raw.bin");
             if (f.open(QIODevice::WriteOnly)) { f.write(L.raw); f.close(); n++; }
-            writeText(outDir + "/learned_raw.txt", QStringList()
-                      << QString("learned_raw.bin starts at SSM address 0x%1, %2 bytes")
-                         .arg(L.rawStart, 6, 16, QChar('0')).arg(L.raw.size()));
+            files++;
+            if (writeText(outDir + "/learned_raw.txt", QStringList()
+                          << QString("learned_raw.bin starts at SSM address 0x%1, %2 bytes")
+                             .arg(L.rawStart, 6, 16, QChar('0')).arg(L.raw.size())))
+                n++;
         }
         ui.pct(100);
         if (n == files) ui.ok(QString("%1 files in %2").arg(n).arg(outDir));

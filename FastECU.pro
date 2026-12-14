@@ -86,6 +86,7 @@ SOURCES += \
     hexedit/searchdialog.cpp \
     log_operations_ssm.cpp \
     r36s_dyno.cpp \
+    r36s_flash_record.cpp \
     logbox.cpp \
     logvalues.cpp \
     main.cpp \
@@ -146,7 +147,8 @@ SOURCES += \
 
 HEADERS += \
     calibration_maps.h \
-    r36s_dyno.h \    
+    r36s_dyno.h \
+    r36s_flash_record.h \  
     calibration_treewidget.h \
     cipher.h \
     dataterminal.h \

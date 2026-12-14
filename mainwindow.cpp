@@ -14,6 +14,7 @@
 #include <QFontMetrics>
 #include <QGridLayout>
 #include <algorithm>
+#include "r36s_flash_record.h"   // R36S: flash record (flash_history.txt)
 
 QString r36sUndoRestore(FileActions::EcuCalDefStructure **defs, int count);   // R36S (menu_actions.cpp)
 void r36sRomChangeLogResave(QWidget *parent, const FileActions::EcuCalDefStructure *def,
@@ -1294,6 +1295,7 @@ int MainWindow::start_ecu_operations(QString cmd_type)
         // R36S: the R36S buttons are ignored while a ROM read/write runs (see r36sGuardAction)
     extern bool r36sEcuBusy;
     struct R36SBusy { R36SBusy() { r36sEcuBusy = true; } ~R36SBusy() { r36sEcuBusy = false; } } r36sBusy;
+    R36sFlashWatch r36sWatch(cmd_type);     // R36S: flash record (ECU ID + result of this operation)
     set_realtime_state(false);
     toggle_realtime();
 
@@ -1674,6 +1676,7 @@ int MainWindow::start_ecu_operations(QString cmd_type)
 
         if (cmd_type == "read")
         {
+            const int r36sReadIndex = ecuCalDefIndex;   // R36S: flash record of this read
             if (ecuCalDef[ecuCalDefIndex]->FullRomData.length())
             {
                 QDateTime dateTime = dateTime.currentDateTime();
@@ -1695,9 +1698,20 @@ int MainWindow::start_ecu_operations(QString cmd_type)
                 ecuCalDefIndex++;
                 save_calibration_file_as();
             }
+            // R36S: a read resets the ECU's learning too: it goes in the record (saved file or not)
+            r36sFlashRecord(this, configValues->calibration_files_directory, r36sWatch,
+                            ecuCalDef[r36sReadIndex]->FullFileName, ecuCalDef[r36sReadIndex]->FullRomData,
+                            ecuCalDef[r36sReadIndex]->RomId);
         }
         else
+        {
+            // R36S: flash record with the bytes written (checksums corrected), before they go back
+            if (cmd_type == "write")
+                r36sFlashRecord(this, configValues->calibration_files_directory, r36sWatch,
+                                ecuCalDef[rom_number]->FullFileName, ecuCalDef[rom_number]->FullRomData,
+                                ecuCalDef[rom_number]->RomId);
             ecuCalDef[rom_number]->FullRomData = fullRomDataTmp;
+        }
 
     }
     vbatt_timer->stop();
@@ -2592,7 +2606,11 @@ FLASH_CLASS* MainWindow::connect_signals_and_run_module(FLASH_CLASS *object)
     QObject::connect(object, &FLASH_CLASS::LOG_W, syslogger, &SystemLogger::log_messages);
     QObject::connect(object, &FLASH_CLASS::LOG_I, syslogger, &SystemLogger::log_messages);
     QObject::connect(object, &FLASH_CLASS::LOG_D, syslogger, &SystemLogger::log_messages);
-
+    // R36S: the flash record notes the ECU ID the module logs
+    if (r36sFlashWatchNow)
+        QObject::connect(object, &FLASH_CLASS::LOG_I, r36sFlashWatchNow, [](QString m, bool, bool) {
+            if (r36sFlashWatchNow) r36sFlashWatchNow->log(m); });
+ 
     object->run();
     return object;
 }

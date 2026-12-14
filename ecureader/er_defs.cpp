@@ -5,6 +5,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QMap>
+#include <QRegularExpression>
+#include <algorithm>
 #include <QXmlStreamReader>
 #include <cmath>
 #include <cstring>
@@ -242,6 +244,45 @@ static QString findDef(const QString &defs, const QString &name)
     return it.hasNext() ? it.next() : QString();
 }
 
+QList<FlashRecordLine> readFlashRecord(const QString &carDir)
+{
+    QList<FlashRecordLine> out;
+    QFile f(carDir + "/flash_history.txt");
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+        return out;
+    while (!f.atEnd())
+    {
+        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+        if (line.isEmpty() || line.startsWith('#'))
+            continue;
+        const QStringList p = line.split('\t');
+        if (p.size() < 5)
+            continue;
+        FlashRecordLine r;
+        r.raw = line;
+        r.date = p.at(0);
+        r.what = p.at(1);
+        r.result = p.at(2);
+        r.ecuId = p.at(3).startsWith("ECU ") ? p.at(3).mid(4) : p.at(3);
+        r.file = p.at(4);
+        r.md5 = p.size() > 5 && p.at(5).startsWith("md5 ") ? p.at(5).mid(4) : QString();
+        out << r;
+    }
+    return out;
+}
+
+// "E2UE101I_V21_2026-12-07_15h24.bin" -> "2026-12-07 15:24" (sorts by time); "" = no date in the name
+static QString nameDate(const QString &file)
+{
+    static const QRegularExpression re("(20\\d\\d)-(\\d\\d)-(\\d\\d)(?:_(\\d\\d)h(\\d\\d))?");
+    const QRegularExpressionMatch m = re.match(file);
+    if (!m.hasMatch())
+        return QString();
+    return QString("%1-%2-%3 %4:%5").arg(m.captured(1), m.captured(2), m.captured(3),
+                                         m.captured(4).isEmpty() ? QString("00") : m.captured(4),
+                                         m.captured(5).isEmpty() ? QString("00") : m.captured(5));
+}
+
 void RomInfo::load(const QString &carDir, const QString &ecuId)
 {
     const QString defs = carDir + "/definitions";
@@ -270,9 +311,24 @@ void RomInfo::load(const QString &carDir, const QString &ecuId)
         problem = "no ROM definition with ECU ID " + ecuId + " in " + defs;
         return;
     }
-    // the newest ROM file in roms/ that one of them matches (its internal ID at its address);
-    // on a tie the longer ID wins (the patched ROM's own definition)
-    QFileInfoList bins = QDir(carDir + "/roms").entryInfoList(QStringList() << "*.bin", QDir::Files, QDir::Time);
+    // the ROM file on the car that one of them matches (its internal ID at its address); on a tie the
+    // longer ID wins (the patched ROM's own definition). Order tried: the flash record's last good
+    // flash, then the newest date in the file name, then the newest file date.
+    QFileInfoList bins = QDir(carDir + "/roms").entryInfoList(QStringList() << "*.bin" << "*.BIN", QDir::Files, QDir::Time);
+    std::stable_sort(bins.begin(), bins.end(), [](const QFileInfo &a, const QFileInfo &b) {
+        return nameDate(a.fileName()) > nameDate(b.fileName());    // no date in the name = after those with one
+    });
+    QString flashed;
+    const QList<FlashRecordLine> record = readFlashRecord(carDir);
+    for (int i = record.size() - 1; i >= 0 && flashed.isEmpty(); i--)
+        if (record.at(i).what == "flash" && record.at(i).result == "ok")
+            flashed = record.at(i).file;
+    for (int i = 0; i < bins.size(); i++)
+        if (!flashed.isEmpty() && bins.at(i).fileName() == flashed)
+        {
+            bins.move(i, 0);
+            break;
+        }
     QByteArray rom;
     int best = -1;
     for (const QFileInfo &fi : bins)
@@ -294,6 +350,13 @@ void RomInfo::load(const QString &carDir, const QString &ecuId)
         {
             rom = d;
             binFile = fi.fileName();
+            if (!flashed.isEmpty() && binFile == flashed)
+                binWhy = "the last flash in flash_history.txt";
+            else if (!nameDate(binFile).isEmpty())
+                binWhy = flashed.isEmpty() ? QString("newest date in the file names (no flash record yet)")
+                                           : "newest date in the file names (" + flashed + " from the flash record is not in roms/)";
+            else
+                binWhy = "newest file date";
             break;
         }
     }

@@ -1087,6 +1087,51 @@ QStringList TmCore::incomingZips() const
     return out;
 }
 
+// R36S: flash_history.txt (FastECU's flash record) is merged, never replaced: the lines of both
+// sides, oldest first, each once. A flash done on this device after its last zip is kept.
+// Returns how many of this device's lines were not in the zip.
+static int tmMergeFlashHistory(const QString &mine, const QString &fromZip)
+{
+    auto readLines = [](const QString &path, QStringList *head, QStringList *rows) {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+            return;
+        while (!f.atEnd())
+        {
+            const QString l = QString::fromUtf8(f.readLine()).trimmed();
+            if (l.isEmpty())
+                continue;
+            if (l.startsWith('#'))
+            {
+                if (!head->contains(l))
+                    *head << l;
+            }
+            else if (!rows->contains(l))
+                *rows << l;
+        }
+    };
+    if (!QFileInfo::exists(mine))
+        return 0;
+    QStringList head, rows, zipRows;
+    readLines(fromZip, &head, &zipRows);
+    readLines(mine, &head, &rows);
+    int added = 0;
+    for (const QString &r : rows)
+        if (!zipRows.contains(r))
+            added++;
+    if (added == 0)
+        return 0;                       // the zip has all of them already
+    for (const QString &r : zipRows)
+        if (!rows.contains(r))
+            rows << r;
+    rows.sort();                        // lines start with the date: oldest first
+    QFile out(fromZip);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+        return 0;
+    out.write((head + rows).join('\n').toUtf8() + "\n");
+    return added;
+}
+
 bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes, QString *err)
 {
     QList<TmZipEntry> entries;
@@ -1157,6 +1202,10 @@ bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes,
                 if (err) *err = QString("Could not move %1/%2").arg(dir, sub);
                 return false;
             }
+        // R36S: the flash record keeps this device's lines too
+        const int flashKept = tmMergeFlashHistory(dir + "/flash_history.txt", tmp + "/flash_history.txt");
+        if (flashKept > 0 && notes)
+            *notes << QString("flash_history.txt: %1 line(s) from this device kept (they were not in the zip).").arg(flashKept);
         if (recycle(dir).isEmpty())
         {
             if (err) *err = "Could not move the old " + car + " folder to the Recycle-Bin.";

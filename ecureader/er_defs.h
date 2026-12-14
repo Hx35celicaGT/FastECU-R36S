@@ -54,12 +54,23 @@ class RomInfo
 {
 public:
     // Finds the EcuFlash ROM definition whose <ecuid> is this ECU ID under carDir/definitions,
-    // the newest .bin in carDir/roms with that ROM's internal ID, and reads the two axis tables.
+    // the ROM file in carDir/roms that is on the car, and reads the two axis tables from it.
+    // Which file: the newest "flash ok" line of carDir/flash_history.txt (FastECU's flash record),
+    // else the newest date in the file names (2026-12-07_15h24), else the newest file date
+    // (copies and zips reset file dates). Only files that hold that ROM's internal ID count.
     void load(const QString &carDir, const QString &ecuId);
     QString romId, defFile, binFile, problem;
+    QString binWhy;           // how binFile was picked (for the report)
     Axis rows, cols;          // Fine Correction Rows (RPM) / Fine Correction Columns (Load)
 };
 
 // x-expressions from the definitions: numbers, x, + - * / &, parentheses, unary minus
 double evalExpr(const QString &expr, double x, bool *ok);
+
+// FastECU's flash record (<car>/flash_history.txt), one line per flash / ROM read
+struct FlashRecordLine
+{
+    QString date, what, result, ecuId, file, md5, raw;   // what: flash / read; result: ok / failed / unknown
+};
+QList<FlashRecordLine> readFlashRecord(const QString &carDir);   // oldest first; empty = no record
 QString fmtNum(double v, int decimals);
