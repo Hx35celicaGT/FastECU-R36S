@@ -492,8 +492,12 @@ long J2534::PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg, unsign
                 if (jack_rx.size() > 65536)
                     jack_rx.remove(0, jack_rx.size() - 65536); // nobody is taking it: keep the newest
                 received = frame.mid(len + 1);                 // bytes read past this frame
-                if (read_timer.elapsed() > (qint64)Timeout)
+                // R36S: give up only between ECU replies. Giving up halfway through a long
+                // K-line reply threw away its first 32-byte pieces and that log row was lost.
+                if (read_timer.elapsed() > (qint64)Timeout && msg_index == 0)
                     break;
+                if (read_timer.elapsed() > (qint64)Timeout * 10)
+                    break;                                     // R36S: never stay in here longer than this
             }
 
             else if (received.at(2) == '3' || received.at(2) == '4' || received.at(2) == '5' || received.at(2) == '6')

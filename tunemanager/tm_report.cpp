@@ -107,9 +107,10 @@ TmReportDialog::TmReportDialog(TmCore *c, const QString &carName, bool r36s, QWi
     title->installEventFilter(this);
     if (r36s)
     {
-        // R36S: no mouse pointer on this screen (A still works as OK)
-        setCursor(Qt::BlankCursor);
-        screen->viewport()->setCursor(Qt::BlankCursor);
+        // R36S: no mouse pointer on this screen (A still works as OK). For the whole app while it is
+        // open, put back in the destructor: a per-window hidden pointer stayed hidden after closing.
+        QApplication::setOverrideCursor(Qt::BlankCursor);
+        hidPointer = true;
     }
     if (mode == BuildReport)
         showBuildStart();
@@ -123,6 +124,11 @@ TmReportDialog::TmReportDialog(TmCore *c, const QString &carName, bool r36s, QWi
 
 TmReportDialog::~TmReportDialog()
 {
+    if (hidPointer)
+    {
+        QApplication::restoreOverrideCursor();      // R36S: the pointer comes back
+        QCursor::setPos(QCursor::pos());             // and is drawn again where it was
+    }
     if (proc && proc->state() != QProcess::NotRunning)
     {
         proc->kill();

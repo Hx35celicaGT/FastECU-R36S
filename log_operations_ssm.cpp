@@ -133,6 +133,11 @@ static void r36sAppendAddr(QByteArray &out, const QString &addrText, const QStri
 static const QString R36S_FILES_DIR = qEnvironmentVariableIsSet("FASTECU_FILES") ? QDir(qEnvironmentVariable("FASTECU_FILES")).absolutePath() + "/" : QString("/root/FastECU/Files/");
 static const int R36S_MAX_DISPLAY = 6;
 static const int R36S_MAX_ADDRESSES = 80;   // one SSM A8 request: length byte limits it to ~84 addresses
+// R36S: K-line SSM logging: ECU data bytes per row that still give about 9 rows a second.
+// More is fine (no rows lost since the J2534 read fix, 2026-12-14), rows just come slower.
+// Logger Setup shows the count, orange past this. (K-line: about 480 bytes a second, so
+// rows per second = 480 / (bytes + 6).)
+static const int R36S_SAFE_REPLY_BYTES = 45;
 
 static QStringList r36sDisplayIds;                    // ids shown in the boxes, in order
 static QHash<int, QPair<double, double> > r36sMinMax; // value index -> (min, max) since logging started
@@ -3514,6 +3519,62 @@ bool r36sLogSetupDialog(QWidget *parent, FileActions::LogValuesStructure *lv, co
  
     tabs->setCurrentIndex(qBound(0, tab, 4));
 
+    // R36S: ECU data per row (K-line): what the ticked values cost, and the safe limit
+    QHash<QString, int> r36sBytesOf;            // value name -> bytes the ECU sends for it
+    for (int j = 0; j < lv->log_value_id.length(); j++)
+        if (lv->log_value_protocol.at(j) == protocol && lv->log_value_enabled.at(j) == "1"
+            && !lv->log_value_address.at(j).isEmpty()
+            && lv->log_value_ecu_byte_index.at(j) != "ard" && lv->log_value_ecu_byte_index.at(j) != "math"
+            && !r36sBytesOf.contains(lv->log_value_name.at(j)))
+            r36sBytesOf.insert(lv->log_value_name.at(j), qBound(1, lv->log_value_length.at(j).toInt(), 4));
+    QHash<QString, QString> r36sSwitchAddrOf;   // switch name -> its byte's address (8 switches can share one)
+    for (int j = 0; j < lv->log_switch_id.length(); j++)
+        if (lv->log_switch_protocol.at(j) == protocol && !r36sSwitchAddrOf.contains(lv->log_switch_name.at(j)))
+            r36sSwitchAddrOf.insert(lv->log_switch_name.at(j), lv->log_switch_address.at(j));
+    auto r36sReplyBytes = [boxes, logList, switchList, r36sBytesOf, r36sSwitchAddrOf]() {
+        QSet<QString> vals, sw;
+        for (QComboBox *cb : boxes)
+            if (cb->currentIndex() > 0)
+                vals.insert(cb->currentText());
+        for (QListWidgetItem *it : logList->selectedItems())
+            vals.insert(it->text());
+        int bytes = 0;
+        for (const QString &v : vals)
+            bytes += r36sBytesOf.value(v, 0);          // math / AUX values cost nothing on the K-line
+        for (QListWidgetItem *it : switchList->selectedItems())
+        {
+            const QString a = r36sSwitchAddrOf.value(it->text());
+            if (!a.isEmpty())
+                sw.insert(a);
+        }
+        return bytes + sw.size();
+    };
+    QLabel *r36sMeter = new QLabel;
+    r36sMeter->setWordWrap(true);
+    auto r36sMeterUpdate = [r36sMeter, r36sReplyBytes]() {
+        const int b = r36sReplyBytes();
+        const double rows = 480.0 / (b + 6);
+        if (b <= R36S_SAFE_REPLY_BYTES)
+        {
+            r36sMeter->setText(QString("ECU data per row: %1 bytes, about %2 rows a second.")
+                               .arg(b).arg(rows, 0, 'f', 1));
+            r36sMeter->setStyleSheet("color: #1a7f1a;");
+        }
+        else
+        {
+            r36sMeter->setText(QString("ECU data per row: %1 bytes, about %2 rows a second (slower past %3; "
+                                       "fewer values = faster rows, a 4-byte value counts 4).")
+                               .arg(b).arg(rows, 0, 'f', 1).arg(R36S_SAFE_REPLY_BYTES));
+            r36sMeter->setStyleSheet("color: #c06000; font-weight: bold;");
+        }
+    };
+    for (QComboBox *cb : boxes)
+        QObject::connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [r36sMeterUpdate](int) { r36sMeterUpdate(); });
+    QObject::connect(logList, &QListWidget::itemSelectionChanged, &dlg, r36sMeterUpdate);
+    QObject::connect(switchList, &QListWidget::itemSelectionChanged, &dlg, r36sMeterUpdate);
+    r36sMeterUpdate();
+    mainLayout->addWidget(r36sMeter);
+ 
     QLabel *note = new QLabel("Highlighted rows are logged. Light rows are shown in a box and always logged. "
                               "A box turns red past its warning limit. Fewer values = faster updates.");
     note->setWordWrap(true);
@@ -3978,9 +4039,58 @@ void MainWindow::ssm_can_init()
     }
 }
 
+// R36S: K-line SSM logging stream. The Tactrix hands the ECU's back-to-back A8 replies over in
+// pieces cut by timing, not at the frame edges: with a long reply (40+ values) most pieces start
+// in the middle of a frame and the values were lost (CSV gaps of 2-3 s every 4 s, the screen
+// stopping and starting). The pieces are joined here and whole frames taken out:
+// 80 f0 10 <len> e8 <values> <checksum>, checksum = sum of the bytes before it.
+static QByteArray r36sSsmRx;
+ 
+static QList<QByteArray> r36sSsmFrames(QByteArray &buf)
+{
+    QList<QByteArray> out;
+    for (;;)
+    {
+        int at = -1;
+        for (int i = 0; i + 2 < buf.size(); i++)
+            if ((uint8_t)buf.at(i) == 0x80 && (uint8_t)buf.at(i + 1) == 0xf0 && (uint8_t)buf.at(i + 2) == 0x10)
+            {
+                at = i;
+                break;
+            }
+        if (at < 0)
+        {
+            if (buf.size() > 2)
+                buf.remove(0, buf.size() - 2);     // keep a header that may be cut in two
+            break;
+        }
+        if (at > 0)
+            buf.remove(0, at);
+        if (buf.size() < 4)
+            break;
+        const int len = (uint8_t)buf.at(3) + 5;
+        if (buf.size() < len)
+            break;                                  // the rest comes with the next read
+        uint8_t sum = 0;
+        for (int i = 0; i < len - 1; i++)
+            sum += (uint8_t)buf.at(i);
+        if (sum == (uint8_t)buf.at(len - 1))
+        {
+            out << buf.left(len);
+            buf.remove(0, len);
+        }
+        else
+            buf.remove(0, 1);                       // not a real frame start: look further on
+    }
+    if (buf.size() > 4096)
+        buf.clear();
+    return out;
+}
+ 
 void MainWindow::log_ssm_values()
 {
-    QByteArray output;
+    r36sSsmRx.clear();     // R36S: a new request: old stream bytes are not for it
+    QByteArray output;    
     QByteArray received;
     uint16_t value_count = 0;
     Q_UNUSED(value_count);   // R36S: counted but not used (upstream code), keeps the build quiet
@@ -4039,13 +4149,19 @@ void MainWindow::log_ssm_values()
 void MainWindow::read_log_serial_data()
 {
     QByteArray received;
-
+    QList<QByteArray> r36sFrames;     // R36S: whole reply frames from this read
+ 
     if (!logparams_read_active)
     {
         logparams_read_active = true;
         //emit LOG_D("Read logger data from ECU", true, true);
         if (serial->get_use_openport2_adapter())
-            received = serial->read_serial_data(100);
+        {
+            // R36S: join the Tactrix pieces and take whole frames out (see r36sSsmFrames)
+            r36sSsmRx.append(serial->read_serial_data(100));
+            r36sFrames = r36sSsmFrames(r36sSsmRx);
+
+        }
         else
         {
             int loop_count = 0;
@@ -4069,8 +4185,10 @@ void MainWindow::read_log_serial_data()
             }
             received.append(serial->read_serial_data(50));
             received.append(serial->read_serial_data(100));
+            r36sFrames << received;
         }
-
+ 
+        for (QByteArray received : r36sFrames)    // R36S: every whole frame (usually one)
         if (received.length() > 6 && (uint8_t)received.at(4) == 0xe8)
         {
             received.remove(0, 5);

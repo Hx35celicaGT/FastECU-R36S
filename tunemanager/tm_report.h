@@ -65,6 +65,7 @@ private:
     bool onR36s = false;                // A (a click) = OK only on the R36S; on the PC clicks do nothing
     qint64 quietUntilMs = 0;            // Y / A ignored until then (key repeat)
     bool busyZip = false;               // the zip is being written
+    bool hidPointer = false;            // R36S: the pointer is hidden while this screen is open
     // Build Tune Report
     std::function<QString(QString *)> deviceReport;
     QString zip, devNote;
