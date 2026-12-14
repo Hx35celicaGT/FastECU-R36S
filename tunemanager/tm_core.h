@@ -8,6 +8,7 @@
 #include <QList>
 #include <QMap>
 #include <QDateTime>
+#include <functional>
 
 // One flash method from protocols.cfg, as in FastECU's "Select protocol" window
 struct TmProtocol
@@ -114,6 +115,17 @@ public:
     bool sendZip(const QString &car, QString *zipPath, QString *err) const;   // -> <car>/export/<car>_<date>.zip
     // R36S: same, with a device report folder added as R36S-report/ (next to <car>/, never in the car)
     bool sendZip(const QString &car, QString *zipPath, QString *err, const QString &reportDir) const;
+    // R36S: Build Tune Report. tuneReportDir (ecuReader --report) goes in as <car>/tune_report/;
+    // maxBytes > 0 = [Zip]: datalogs/ newest first only while the zip stays under it, the ones left out in
+    // *skipped and in <car>/tune_report/not_in_this_zip.txt. Name: <car>_<date>[_TuneReport].zip
+    struct SendOptions
+    {
+        QString reportDir;               // device report (R36S), "" = none
+        QString tuneReportDir;           // ecuReader files, "" = none (Skip)
+        qint64 maxBytes = 0;             // 0 = [Full]
+        std::function<void(qint64 done, qint64 total)> progress;
+    };
+    bool sendZip(const QString &car, QString *zipPath, QString *err, const SendOptions &opt, QStringList *skipped) const;
     // What a zip holds: the car it is ("" + *err = not a car zip), files, newest file date
     bool peekZip(const QString &zip, QString *car, int *files, QDateTime *newest, QString *err) const;
     // Receive: the car's folder becomes exactly the zip (definitions/, export/, import/ kept).

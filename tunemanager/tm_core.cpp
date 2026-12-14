@@ -2,6 +2,7 @@
 #include "tm_zip.h"
 
 #include <QDir>
+#include <algorithm>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
@@ -888,6 +889,7 @@ static bool tmZipSkipped(const QString &rel)
     const QString top = rel.section('/', 0, 0);
     return top == "export" || top == "import" || top == "pc_windows.txt"
         || top.compare("History", Qt::CaseInsensitive) == 0
+        || top == "tune_report"          // R36S: a report that came back in a zip; a new one is made each time
         || top.startsWith(".");
 }
 
@@ -913,6 +915,15 @@ bool TmCore::sendZip(const QString &car, QString *zipPath, QString *err) const
 
 bool TmCore::sendZip(const QString &car, QString *zipPath, QString *err, const QString &reportDir) const
 {
+    SendOptions opt;
+    opt.reportDir = reportDir;
+    return sendZip(car, zipPath, err, opt, nullptr);
+}
+
+// R36S: Send zip with options (Build Tune Report)
+bool TmCore::sendZip(const QString &car, QString *zipPath, QString *err, const SendOptions &opt,
+                     QStringList *skipped) const
+{
     if (car.isEmpty() || !QFileInfo::exists(carDir(car) + "/car.ini"))
     {
         if (err) *err = "Pick a car first (None has no zip).";
@@ -921,29 +932,76 @@ bool TmCore::sendZip(const QString &car, QString *zipPath, QString *err, const Q
     const QString dir = carDir(car) + "/export";
     QDir().mkpath(dir);
     // "Victor/WRX" -> Victor_WRX_<date>.zip; inside, the files stay under Victor/WRX/
+    const bool tuneReport = !opt.tuneReportDir.isEmpty() && QFileInfo(opt.tuneReportDir).isDir();
     const QString base = QString(car).replace('/', '_');
-    QString path = dir + "/" + base + "_" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + ".zip";
+    const QString stamp = QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + (tuneReport ? "_TuneReport" : "");
+    QString path = dir + "/" + base + "_" + stamp + ".zip";
     for (int n = 2; QFileInfo::exists(path); n++)
-        path = dir + "/" + base + "_" + QDateTime::currentDateTime().toString("yyyy-MM-dd_HH'h'mm") + "_" + QString::number(n) + ".zip";
+        path = dir + "/" + base + "_" + stamp + "_" + QString::number(n) + ".zip";
+    // Every file of the car; with a limit the CSV logs are kept apart and go last, newest first
     QList<TmZipSource> sources;
-    TmZipSource carFiles;
-    carFiles.baseDir = carDir(car);
-    carFiles.relFiles = zipFilesOf(car);
-    carFiles.prefix = car + "/";
+    TmZipSource carFiles, logs;
+    carFiles.baseDir = logs.baseDir = carDir(car);
+    carFiles.prefix = logs.prefix = car + "/";
+    logs.optional = true;
+    for (const QString &rel : zipFilesOf(car))
+    {
+        if (opt.maxBytes > 0 && rel.startsWith("datalogs/"))
+            logs.relFiles << rel;
+        else
+            carFiles.relFiles << rel;
+    }
+    std::sort(logs.relFiles.begin(), logs.relFiles.end(), [&](const QString &x, const QString &y) {
+        return QFileInfo(logs.baseDir + "/" + x).lastModified() > QFileInfo(logs.baseDir + "/" + y).lastModified();
+    });
     sources << carFiles;
-    if (!reportDir.isEmpty() && QFileInfo(reportDir).isDir())
+    if (tuneReport)
+    {
+        TmZipSource tr;
+        tr.baseDir = opt.tuneReportDir;
+        tr.prefix = car + "/tune_report/";
+        QDirIterator it(opt.tuneReportDir, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext())
+            tr.relFiles << QDir(opt.tuneReportDir).relativeFilePath(it.next());
+        tr.relFiles.sort();
+        sources << tr;
+    }
+    if (!opt.reportDir.isEmpty() && QFileInfo(opt.reportDir).isDir())
     {
         // R36S: the device report, as R36S-report/ beside the car (Receive zip never puts it in a car)
         TmZipSource report;
-        report.baseDir = reportDir;
+        report.baseDir = opt.reportDir;
         report.prefix = "R36S-report/";
-        QDirIterator it(reportDir, QDir::Files, QDirIterator::Subdirectories);
+        QDirIterator it(opt.reportDir, QDir::Files, QDirIterator::Subdirectories);
         while (it.hasNext())
-            report.relFiles << QDir(reportDir).relativeFilePath(it.next());
+            report.relFiles << QDir(opt.reportDir).relativeFilePath(it.next());
         report.relFiles.sort();
         sources << report;
     }
-    if (!TmZip::write(path, sources, err))
+    if (!logs.relFiles.isEmpty())
+        sources << logs;
+    TmZipOptions zo;
+    zo.maxBytes = opt.maxBytes;
+    zo.progress = opt.progress;
+    zo.skipped = skipped;
+    if (opt.maxBytes > 0)
+    {
+        zo.tailName = car + "/tune_report/not_in_this_zip.txt";
+        zo.tailData = [&](const QStringList &left) {
+            if (left.isEmpty())
+                return QByteArray();
+            QString t = QString("Not in this zip (it is kept under %1 MB for email): %2 older logs.\n"
+                                "They are still on the device that made the zip. To get them: a [Full] zip, or "
+                                "Tuning files / Whole card in R36S Data Transfer.\n"
+                                "Receive zip of this zip makes the car exactly this zip: logs the other side has "
+                                "that are not in it go to its Recycle-Bin.\n\n")
+                            .arg(opt.maxBytes / 1048576).arg(left.size());
+            for (const QString &n : left)
+                t += n.mid(car.size() + 1) + "\n";
+            return t.toUtf8();
+        };
+    }
+    if (!TmZip::write(path, sources, zo, err))
         return false;
     if (zipPath) *zipPath = path;
     return true;

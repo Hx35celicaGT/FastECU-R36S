@@ -65,3 +65,11 @@ rep_*_replica.h
 /.xml
 fastecu-debug.log*
 tunemanager/build/
+
+# Tune Report test output and local leftovers
+/learned/
+/dtc/
+__pycache__/
+*.bak
+ecureader/build/
+ramholetool/build/Recycle-Bin

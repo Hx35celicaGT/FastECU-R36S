@@ -1,4 +1,4 @@
-// Tune Manager - Data Transfer (R36S): Send zip, Receive zip, Tuning files, Definitions,
+// Tune Manager - Data Transfer (R36S): Build Tune Report, Receive zip, Tuning files, Definitions,
 // Whole card. Runs FastECU-R36S/fastecu-transfer.sh and stays on its screen until B is
 // pressed, so nothing else (FastECU, the menu) can run while the USB port is shared.
 #pragma once

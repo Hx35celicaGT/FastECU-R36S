@@ -93,6 +93,12 @@ bool TmZip::write(const QString &zipPath, const QString &baseDir, const QStringL
 
 bool TmZip::write(const QString &zipPath, const QList<TmZipSource> &sources, QString *err)
 {
+    return write(zipPath, sources, TmZipOptions(), err);
+}
+
+// R36S: the writer, with options (size limit for optional sources, progress, closing entry)
+bool TmZip::write(const QString &zipPath, const QList<TmZipSource> &sources, const TmZipOptions &opt, QString *err)
+{
     QFile out(zipPath);
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate))
     {
@@ -105,18 +111,20 @@ bool TmZip::write(const QString &zipPath, const QList<TmZipSource> &sources, QSt
         if (err) *err = why;
         return false;
     };
+    qint64 total = 0, done = 0;
+    for (const TmZipSource &src : sources)
+        for (const QString &rel : src.relFiles)
+            total += QFileInfo(QDir(src.baseDir).filePath(rel)).size();
+    if (opt.skipped)
+        opt.skipped->clear();
+    QStringList skipped;
     QByteArray central;
     quint16 count = 0;
-    for (const TmZipSource &src : sources)
-    for (const QString &rel : src.relFiles)
-    {
-        QFile f(QDir(src.baseDir).filePath(rel));
-        if (!f.open(QIODevice::ReadOnly))
-            return fail("Could not read " + f.fileName());
-        const QByteArray data = f.readAll();
-        const QDateTime mod = QFileInfo(f).lastModified();
-        f.close();
-        const QByteArray name = (src.prefix + rel).toUtf8();
+    // One entry: local header + data now, central record kept for the end.
+    // limit > 0: only if the zip stays under it (false, nothing written, if not)
+    auto addEntry = [&](const QByteArray &name, const QByteArray &data, const QDateTime &mod, qint64 limit,
+                        bool *wrote) -> bool {
+        *wrote = false;
         const quint32 crc = quint32(crc32(0L, reinterpret_cast<const Bytef *>(data.constData()), uInt(data.size())));
         QByteArray packed;
         quint16 method = 8;
@@ -125,6 +133,9 @@ bool TmZip::write(const QString &zipPath, const QList<TmZipSource> &sources, QSt
             packed = data;               // doesn't get smaller: store it
             method = 0;
         }
+        // local header 30 + central record 46 + the name twice; 22 end record + 64 KB kept for the closing entry
+        if (limit > 0 && out.pos() + central.size() + 76 + 2 * name.size() + packed.size() + 22 + 65536 > limit)
+            return true;
         quint16 t, d;
         dosTime(mod, t, d);
         const quint32 offset = quint32(out.pos());
@@ -144,9 +155,47 @@ bool TmZip::write(const QString &zipPath, const QList<TmZipSource> &sources, QSt
         put32(central, offset);
         central.append(name);
         count++;
+        *wrote = true;
         if (out.pos() > 0xF0000000LL)
             return fail("Too big for a zip (over 4 GB)");
+        return true;
+    };
+    for (const TmZipSource &src : sources)
+    for (const QString &rel : src.relFiles)
+    {
+        QFile f(QDir(src.baseDir).filePath(rel));
+        if (src.optional && !skipped.isEmpty())
+        {
+            // one did not fit: the rest (older) are left out too, newest first; not even read
+            skipped << src.prefix + rel;
+            done += f.size();
+            if (opt.progress)
+                opt.progress(done, total);
+            continue;
+        }
+        if (!f.open(QIODevice::ReadOnly))
+            return fail("Could not read " + f.fileName());
+        const QByteArray data = f.readAll();
+        const QDateTime mod = QFileInfo(f).lastModified();
+        f.close();
+        bool wrote = false;
+        if (!addEntry((src.prefix + rel).toUtf8(), data, mod, src.optional ? opt.maxBytes : 0, &wrote))
+            return false;
+        if (!wrote)
+            skipped << src.prefix + rel;
+        done += data.size();
+        if (opt.progress)
+            opt.progress(done, total);
     }
+    const QByteArray tail = (!opt.tailName.isEmpty() && opt.tailData) ? opt.tailData(skipped) : QByteArray();
+    if (!tail.isEmpty())                 // empty = no closing entry
+    {
+        bool wrote = false;
+        if (!addEntry(opt.tailName.toUtf8(), tail, QDateTime::currentDateTime(), 0, &wrote))
+            return false;
+    }
+    if (opt.skipped)
+        *opt.skipped = skipped;
     const quint32 cdOffset = quint32(out.pos());
     QByteArray end;
     put32(end, SIG_END); put16(end, 0); put16(end, 0); put16(end, count); put16(end, count);

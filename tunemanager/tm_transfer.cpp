@@ -15,12 +15,14 @@
 #include <QSysInfo>
 #include <QRegularExpression>
 #include "tm_zip.h"
+#include "tm_report.h"
 
 // The rows of the menu: what it is, what the drive holds, who can use it
 struct TmTransferKind { const char *id, *name, *about; };
 static const TmTransferKind KINDS[] = {
-    { "zip-send",    "Send zip",     "The whole car (every ROM, log, note and FastECU setup) as one zip on the "
-                                     "FASTECU drive, to email or copy. Definitions are not in it." },
+    { "zip-send",    "Build Tune Report", "Reads the ECU (learned values, codes, freeze frame; Skip = no read), then "
+                                     "the car (ROMs, logs, notes, FastECU setup, its own definitions) as one zip on the "
+                                     "FASTECU drive, to email or copy. Zip = at most 15 MB, Full = everything." },
     { "zip-receive", "Receive zip",  "An empty FASTECU drive: put the zip you got on it. The car becomes exactly "
                                      "what is in the zip (the old one goes to the Recycle-Bin)." },
     { "tuning",      "Tuning files", "The FASTECU drive with the car's folder: ROMs, logs, notes, logging setup. "
@@ -32,7 +34,7 @@ static const TmTransferKind KINDS[] = {
     { "report",      "Send report",  "A device report as one zip on the FASTECU drive, to email for troubleshooting: "
                                      "the apps' logs, the usage history and a device summary. No ROMs, car logs, "
                                      "notes or pictures. Works with None too." },
-    { "report-in-zip", "Report in Send zip", "Y: switch on / off. On: every Send zip also has a device report "
+    { "report-in-zip", "Device report in zip", "Y: switch on / off. On: every Tune Report zip also has a device report "
                                      "(app logs and usage history for troubleshooting, no personal files)." },
 };
 static const char *REPORT_SENTENCE = "Includes a device report (app logs and usage history for troubleshooting, "
@@ -243,27 +245,36 @@ void TmTransferDialog::start(int row)
     {
         if (car.isEmpty())
         {
-            showText(Result, "Send zip", "Pick a car in Tune Manager first (Use this car). None has no zip.", "Y / B: back");
+            showText(Result, "Build Tune Report", "Pick a car in Tune Manager first (Use this car). None has no zip.", "Y / B: back");
             return;
         }
-        showText(Busy, "Send zip", "Making the zip of " + TmCore::shownName(car) + "...", "");
-        QString zip, err, reportDir, reportErr;
+        // R36S: Build Tune Report (black screen: ECU read, [Zip] / [Full], the zip), then the drive
+        TmReportDialog build(core, car, true, this, TmReportDialog::BuildReport);
         if (reportInZip())
-            reportDir = makeReport(&reportErr);      // no report: the zip is still made, without it
-        if (!core->sendZip(car, &zip, &err, reportDir))
+            build.setDeviceReport([this](QString *e) { return makeReport(e); });   // none: the zip is made without it
+        build.exec();
+        lastStartMs = QDateTime::currentMSecsSinceEpoch();   // the Y that closed it is not a new press
+        const QString zip = build.zipPath();
+        if (zip.isEmpty())
         {
-            showText(Result, "Send zip", "Could not make the zip:\n" + err, "Y / B: back");
+            showMenu();                                      // cancelled
             return;
         }
         const double mb = QFileInfo(zip).size() / 1048576.0;
         QString text = QString("The FASTECU drive holds only:\n\n    %1   (%2 MB)\n\n"
-                               "1. On the phone / PC open the FASTECU drive and share / email the zip, or copy it off.\n"
-                               "2. Eject the drive on the phone / PC.\n"
-                               "3. Press B.").arg(QFileInfo(zip).fileName()).arg(mb, 0, 'f', 1);
-        if (!reportDir.isEmpty())
+                               "1. Plug the USB-C cable into the phone / PC (the OBD cable unplugged).\n"
+                               "2. On the phone / PC open the FASTECU drive and share / email the zip, or copy it off.\n"
+                               "3. Eject the drive on the phone / PC.\n"
+                               "4. Press B.").arg(QFileInfo(zip).fileName()).arg(mb, 0, 'f', 1);
+        if (!build.hasTuneReport())
+            text += "\n\nNo ECU read in it (Skip).";
+        if (!build.skippedLogs().isEmpty())
+            text += QString("\n\nNot in it: %1 older logs (listed in the zip). Use Full or Tuning files for those.")
+                        .arg(build.skippedLogs().size());
+        if (build.deviceReportNote() == "ok")
             text += QString("\n\n") + REPORT_SENTENCE;
-        else if (reportInZip())
-            text += "\n\nNo device report in it: " + reportErr;
+        else if (!build.deviceReportNote().isEmpty())
+            text += "\n\n" + build.deviceReportNote();
         if (mb > 24)
             text += "\n\nOver about 25 MB is too big for most email: copy it to a PC, or use a share link.";
         turnOn(QStringList() << "on" << "zip-send" << zip, text);

@@ -41,6 +41,7 @@ private:
     QLabel *details;
     QPushButton *newBtn, *editBtn, *useBtn, *folderBtn;
     QPushButton *sendZipBtn, *recvZipBtn, *transferBtn;
+    QPushButton *readEcuBtn;              // Read ECU: codes / learned values (ecuReader)
     QString transferScript;
     QLabel *hintLabel;
     QHBoxLayout *btnRow;
@@ -71,6 +72,7 @@ private:
     void receiveZip();
     bool loadZip(const QString &zip);       // asks, then the car becomes the zip
     void dataTransfer();                    // R36S
+    void readEcu();                         // Read ECU screen (tm_report)
     void checkIncoming();                   // zips left by the R36S drive: ask to load them
     QWidget *makeFileTab(QTreeWidget *&list, const QString &sub, const QString &filter);
     void fillFiles(QTreeWidget *list, const QString &sub, const QString &filter);

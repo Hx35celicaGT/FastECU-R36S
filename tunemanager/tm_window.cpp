@@ -1,5 +1,6 @@
 #include "tm_window.h"
 #include "tm_transfer.h"
+#include "tm_report.h"
 
 #include <QApplication>
 #include <QLabel>
@@ -222,17 +223,20 @@ TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
     editBtn = new QPushButton("Edit car...");
     useBtn = new QPushButton("Use this car");
     folderBtn = new QPushButton("Open folder");
-    sendZipBtn = new QPushButton("Send zip...");
-    sendZipBtn->setToolTip("The whole car as one zip (every ROM, log, note, FastECU setup; not definitions), to email");
+    sendZipBtn = new QPushButton("Build Tune Report...");
+    sendZipBtn->setToolTip("Reads the ECU (learned values, codes, freeze frame; Skip = no read), then the whole car as one zip, to email");
     recvZipBtn = new QPushButton("Receive zip...");
     recvZipBtn->setToolTip("A car zip from Send zip: the car becomes exactly what is in it (old one to the Recycle-Bin)");
     transferBtn = new QPushButton("Data Transfer");
     transferBtn->hide();                  // R36S only (setTransferScript)
+    readEcuBtn = new QPushButton("Read ECU...");
+    readEcuBtn->setToolTip("Trouble codes and learned values from the car's ECU (read only; Tactrix, key ON, FastECU closed)");
     btns->addWidget(newBtn);
     btns->addWidget(editBtn);
     btns->addWidget(sendZipBtn);
     btns->addWidget(recvZipBtn);
     btns->addWidget(transferBtn);
+    btns->addWidget(readEcuBtn);
     btns->addStretch();
     btns->addWidget(folderBtn);
     btns->addWidget(useBtn);
@@ -252,6 +256,7 @@ TmWindow::TmWindow(TmCore *c, QWidget *parent) : QWidget(parent), core(c)
     connect(sendZipBtn, &QPushButton::clicked, this, [this]() { sendZip(); });
     connect(recvZipBtn, &QPushButton::clicked, this, [this]() { receiveZip(); });
     connect(transferBtn, &QPushButton::clicked, this, [this]() { dataTransfer(); });
+    connect(readEcuBtn, &QPushButton::clicked, this, [this]() { readEcu(); });
 
     resize(780, 480);
      // Start: the active car's owner is open and the active car is picked; every other owner folded
@@ -372,6 +377,7 @@ void TmWindow::showDetails()
         loadNotes(QString());
         editBtn->setEnabled(false);
         sendZipBtn->setEnabled(false);
+        readEcuBtn->setEnabled(false);
         useBtn->setText("Use this car");
         useBtn->setEnabled(false);
         for (int t = 1; t <= 3; t++)
@@ -395,6 +401,7 @@ void TmWindow::showDetails()
     const bool isActive = (car == core->activeCar());
     editBtn->setEnabled(!car.isEmpty());
     sendZipBtn->setEnabled(!car.isEmpty());
+    readEcuBtn->setEnabled(!car.isEmpty());
     useBtn->setText(car.isEmpty() ? "Use None" : "Use this car");
     useBtn->setEnabled(!isActive);
     tabs->setTabEnabled(1, !car.isEmpty());
@@ -585,34 +592,15 @@ void TmWindow::openFolder()
 
 // ---------------------------------------------------------------- Send zip / Receive zip
 
-// PC: the selected car -> <car>/export/<car>_<date>.zip
+// PC: Build Tune Report for the selected car (black screen: ECU read, [Zip] / [Full]) -> <car>/export/<car>_<date>[_TuneReport].zip
 void TmWindow::sendZip()
 {
     const QString car = selectedCar();
     if (car.isEmpty())
         return;
-    saveNotes();
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QString zip, err;
-    const bool ok = core->sendZip(car, &zip, &err);
-    QApplication::restoreOverrideCursor();
-    if (!ok)
-    {
-        QMessageBox::warning(this, "Send zip", err);
-        return;
-    }
-    const double mb = QFileInfo(zip).size() / 1048576.0;
-    QMessageBox box(QMessageBox::Information, "Send zip",
-                    QString("%1  (%2 MB, %3 files)\n\nin %4\n\nEverything in the car's folder: ROMs, logs, notes, "
-                            "car settings and FastECU's logging / CSV setup. Not definitions.%5")
-                        .arg(QFileInfo(zip).fileName()).arg(mb, 0, 'f', 1).arg(core->zipFilesOf(car).size())
-                        .arg(QFileInfo(zip).absolutePath())
-                        .arg(mb > 24 ? QString("\n\nOver about 25 MB is too big for most email: use a share link.") : QString()),
-                    QMessageBox::Ok, this);
-    QPushButton *open = box.addButton("Open folder", QMessageBox::ActionRole);
-    box.exec();
-    if (box.clickedButton() == open)
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(zip).absolutePath()));
+saveNotes();
+    TmReportDialog build(core, car, r36s, this, TmReportDialog::BuildReport);
+    build.exec();                        // the zip, its size and [Open folder] are on that screen
 }
 
 // PC: pick a zip (Downloads first)
@@ -725,6 +713,16 @@ void TmWindow::dataTransfer()
     checkIncoming();
 }
 
+// Read ECU: the black screen with [Codes] [Learning] [Back] (ecuReader, read only)
+void TmWindow::readEcu()
+{
+    const QString car = selectedCar();
+    if (car.isEmpty())
+        return;
+    TmReportDialog dlg(core, car, r36s, this);
+    dlg.exec();
+}
+ 
 // ---------------------------------------------------------------- Tunes / Logs tabs
 
 // Refill both lists, keeping what was selected
