@@ -343,6 +343,14 @@ long J2534::PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg, unsign
     //emit LOG_D("Recieved data: " + parseMessageToHex(received), true, true);
     while (received.length() > 0 && is_serial_port_open())
     {
+        // R36S: never stay in here longer than 10 x Timeout, whatever arrives (the ECU streams
+        // non-stop, so a reply whose end was missed would keep this loop going)
+        if (read_timer.elapsed() > (qint64)Timeout * 10)
+        {
+            emit LOG_W(QString("R36S: Tactrix read stopped after %1 ms, %2 bytes of a reply dropped")
+                       .arg(read_timer.elapsed()).arg(msg_index), true, true);
+            break;
+        }
         //added 11-6-2026
         // R36S: resync. Every adapter message starts with "ar". If a byte was lost the old
         // code kept appending to a buffer that never started with "ar" and never returned.
@@ -611,7 +619,7 @@ long J2534::PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg, unsign
                     //emit LOG_D("Message byte count: " + QString::number(msg_byte_cnt), true, true);
                     for (unsigned long i = 0; i < msg_byte_cnt; i++)
                     {
-                        if (received.at(2) == '3' || received.at(2) == '4')
+                        if ((received.at(2) == '3' || received.at(2) == '4') && msg_index < PASSTHRU_MSG_DATA_SIZE)   // R36S: never past the end of Data
                             pMsg->Data[msg_index++] = (uint8_t)received.at(i + 5);
                         if (received.at(2) == '5' || received.at(2) == '6')
                         {

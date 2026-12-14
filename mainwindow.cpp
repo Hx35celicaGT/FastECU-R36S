@@ -15,6 +15,7 @@
 #include <QGridLayout>
 #include <algorithm>
 #include "r36s_flash_record.h"   // R36S: flash record (flash_history.txt)
+#include "r36s_record_guard.h"   // R36S: no waiting windows while a CSV records
 
 QString r36sUndoRestore(FileActions::EcuCalDefStructure **defs, int count);   // R36S (menu_actions.cpp)
 void r36sRomChangeLogResave(QWidget *parent, const FileActions::EcuCalDefStructure *def,
@@ -481,6 +482,8 @@ MainWindow::MainWindow(QString peerAddress, QString peerPassword, QWidget *paren
     statusBar()->addWidget(status_bar_spacer);
     statusBar()->addPermanentWidget(status_bar_ecu_label);
     statusBar()->setSizeGripEnabled(true);
+    // R36S: while a CSV records, windows that wait for an answer do not open (r36s_record_guard.h)
+    r36sRecordGuardInstall(this, [this]() { return logging_state && write_datalog_to_file; });
 
     setSplashScreenProgress("Preparing up treewidget...", 10);
     ui->calibrationFilesTreeWidget->setHeaderLabel("Calibration Files");

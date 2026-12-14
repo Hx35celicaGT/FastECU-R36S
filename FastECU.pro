@@ -87,6 +87,7 @@ SOURCES += \
     log_operations_ssm.cpp \
     r36s_dyno.cpp \
     r36s_flash_record.cpp \
+    r36s_record_guard.cpp \
     logbox.cpp \
     logvalues.cpp \
     main.cpp \
@@ -148,7 +149,8 @@ SOURCES += \
 HEADERS += \
     calibration_maps.h \
     r36s_dyno.h \
-    r36s_flash_record.h \  
+    r36s_flash_record.h \
+    r36s_record_guard.h \
     calibration_treewidget.h \
     cipher.h \
     dataterminal.h \
