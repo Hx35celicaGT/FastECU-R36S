@@ -176,7 +176,7 @@ make_report() {	# $1 = folder: makes $1/R36S-report/
 	add() {	# $1 = file, $2 = name in logs/, $3 = most bytes (the end of the file)
 		[ -f "$1" ] && tail -c "$3" "$1" > "$R/logs/$2"
 	}
-	for a in fastecu tunemanager voryn; do
+		for a in fastecu tunemanager voryn programmanager; do
 		add "$PKG/$a-debug.log" "$a-debug.log" 200000
 		add "$PKG/$a-debug.log.old" "$a-debug.log.old" 120000
 		add "$PKG/$a-start.log" "$a-start.log" 20000

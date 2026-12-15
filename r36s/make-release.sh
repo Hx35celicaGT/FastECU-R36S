@@ -36,7 +36,7 @@ TM="${TM:-/root/tunemanager/build/tunemanager}"
 VORYN="${VORYN:-/root/FlexCtl/flexctl}"
 VORYN_SRC="${VORYN_SRC:-$HOME/FlexCtl-pc}"
 ECUREADER="${ECUREADER:-/root/ecureader/build/ecureader}"
-RAMHOLE="${RAMHOLE:-/root/FastECU/ramholetool/build/ramholetool}"
+RAMHOLE="${RAMHOLE:-/root/ramholetool/build/ramholetool}"
 PLUGINS="${PLUGINS:-platforms imageformats egldeviceintegrations generic platforminputcontexts}"
 QT_PLUGIN_DIR=/usr/lib/qt/plugins
 
@@ -261,6 +261,12 @@ sudo rm -f "$CHROOT$GAMEPAD" "$CHROOT/tmp/fastecu-gamepad_mouse.cpp" "$CHROOT$VT
 sudo rm -f "$CHROOT$PROGMAN" "$CHROOT/tmp/fastecu-progman.cpp"
 
 # ---------- zip ----------
+# Every program in the zip must be an R36S (ARM aarch64) build: a PC build can't start there
+for f in FastECU tunemanager ecureader progman flexctl ramholetool gamepad_mouse vtkbd; do
+    [ -f "$PKG/app/$f" ] || continue
+    file "$PKG/app/$f" | grep -q 'ARM aarch64' \
+        || die "app/$f is not an R36S build (ARM aarch64): $(file -b "$PKG/app/$f" | cut -d, -f1-2)"
+done
 # package.ini: every program with its files + sha256, for Program Manager
 COMMIT="$(git rev-parse --short HEAD)"
 [ -n "$(git status --porcelain --untracked-files=no)" ] && COMMIT="$COMMIT-dirty"

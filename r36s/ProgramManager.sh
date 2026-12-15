@@ -32,6 +32,21 @@ stty -F "$CON" -echo 2>/dev/null                 # don't print key presses
 printf '\033c\033[?25l' > "$CON" 2>/dev/null      # clear, hide the text cursor
 
 msg() { echo "$*"; printf '%s\n' "$*" > "$CON" 2>/dev/null; }
+# CPU limit (lockup fix 2026-11-20: every launcher sets it): the Settings value, else 1008 MHz
+SETTINGS="$PKG/r36s-settings.sh"
+if [ -f "$SETTINGS" ]; then
+    sh "$SETTINGS" cpu
+else
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do echo 1008000 > $p/scaling_max_freq; echo 1008000 > $p/scaling_min_freq; done
+fi
+
+# CPU limit (lockup fix 2026-11-20: every launcher sets it): the Settings value, else 1008 MHz
+SETTINGS="$PKG/r36s-settings.sh"
+if [ -f "$SETTINGS" ]; then
+    sh "$SETTINGS" cpu
+else
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do echo 1008000 > $p/scaling_max_freq; echo 1008000 > $p/scaling_min_freq; done
+fi
 
 # A USB transfer that is on uses the USB port: no stick then
 MODE="$(usbgadget 2>/dev/null | head -1)"
