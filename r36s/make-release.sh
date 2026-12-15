@@ -23,6 +23,8 @@
 # v2 2026-11-28: Tune Manager, Voryn, vtkbd, fastecu-transfer.sh, Settings / Shut Down, report;
 #                the old one-button transfer scripts are gone (transfers live in Tune Manager).
 # v3 2026-11-30: qt5ct plugins + dark colour set (Settings > Theme: Light / Dark), if in the chroot.
+# v4 2026-12-15: Programs zip for Program Manager: ecuReader, RamHole Tool, Program Manager (static
+#                progman + ProgramManager.sh) and package.ini (r36s/make-package-ini.sh).
 #
 # Needs on the PC: sudo, zip, git. Needs in the chroot: pacman, ldd.
 
@@ -33,6 +35,8 @@ APP="${APP:-/root/FastECU}"
 TM="${TM:-/root/tunemanager/build/tunemanager}"
 VORYN="${VORYN:-/root/FlexCtl/flexctl}"
 VORYN_SRC="${VORYN_SRC:-$HOME/FlexCtl-pc}"
+ECUREADER="${ECUREADER:-/root/ecureader/build/ecureader}"
+RAMHOLE="${RAMHOLE:-/root/FastECU/ramholetool/build/ramholetool}"
 PLUGINS="${PLUGINS:-platforms imageformats egldeviceintegrations generic platforminputcontexts}"
 QT_PLUGIN_DIR=/usr/lib/qt/plugins
 
@@ -47,6 +51,11 @@ command -v zip >/dev/null || die "zip is not installed on the PC"
 [ -x "$CHROOT$APP/FastECU" ] || die "no built program at $CHROOT$APP/FastECU (build it first)"
 [ -x "$CHROOT$TM" ] || die "no Tune Manager at $CHROOT$TM (build it in the chroot first, see TuneManager-Part4 steps)"
 [ -x "$CHROOT$VORYN" ] || echo "WARNING: no Voryn at $CHROOT$VORYN - the zip will have no Voryn"
+[ -x "$CHROOT$ECUREADER" ] || die "no ecuReader at $CHROOT$ECUREADER (build it in the chroot first)"
+[ -x "$CHROOT$RAMHOLE" ] || echo "WARNING: no RamHole Tool at $CHROOT$RAMHOLE - the zip will have no RamHole Tool"
+for f in r36s/progman/progman.cpp r36s/ProgramManager.sh r36s/make-package-ini.sh; do
+    [ -f "$REPO/$f" ] || die "missing $f"
+    done
 in_chroot /bin/true 2>/dev/null || die "cannot enter the chroot at $CHROOT (is qemu-user-static / binfmt set up?)"
 
 if [ -n "$(git status --porcelain --untracked-files=no)" ] && [ "${ALLOW_DIRTY:-0}" != 1 ]; then
@@ -91,6 +100,21 @@ if [ -x "$CHROOT$VORYN" ]; then
     cp "$CHROOT$VORYN" "$PKG/app/flexctl"
     ELF_FILES+=("$VORYN")
 fi
+# ecuReader (Tune Manager's Read ECU / Build Tune Report) and RamHole Tool (add-on)
+cp "$CHROOT$ECUREADER" "$PKG/app/ecureader"
+ELF_FILES+=("$ECUREADER")
+if [ -x "$CHROOT$RAMHOLE" ]; then
+    cp "$CHROOT$RAMHOLE" "$PKG/app/ramholetool"
+    ELF_FILES+=("$RAMHOLE")
+fi
+ 
+# Program Manager: built STATIC here from r36s/progman, so it never needs the bundled
+# libraries (that is why it is not in ELF_FILES) and a bad update can't break it
+PROGMAN=/tmp/fastecu-progman
+sudo cp "$REPO/r36s/progman/progman.cpp" "$CHROOT/tmp/fastecu-progman.cpp"
+in_chroot g++ -O2 -std=c++17 -static -o "$PROGMAN" /tmp/fastecu-progman.cpp \
+    || die "progman did not compile in the chroot"
+cp "$CHROOT$PROGMAN" "$PKG/app/progman"
 
 for dir in $PLUGINS; do
     src="$CHROOT$QT_PLUGIN_DIR/$dir"
@@ -191,12 +215,18 @@ cp "$REPO/LICENSE" "$PKG/LICENSE.txt"
 cp "$REPO/CHANGES-R36S.md" "$PKG/CHANGES-R36S.md"
 cp "$REPO/r36s/README.txt" "$PKG/README.txt"
 # Ports-menu launchers (next to FastECU-R36S/)
-LAUNCHERS="FastECU.sh TuneManager.sh Settings.sh ShutDown.sh"
+LAUNCHERS="FastECU.sh TuneManager.sh Settings.sh ShutDown.sh ProgramManager.sh"
 [ -x "$CHROOT$VORYN" ] && LAUNCHERS="$LAUNCHERS Voryn.sh"
 for s in $LAUNCHERS; do
     sed 's/\r$//' "$REPO/r36s/$s" > "$OUT/$s"
     chmod +x "$OUT/$s"
 done
+# RamHole Tool's launcher lives with its source
+if [ -x "$CHROOT$RAMHOLE" ]; then
+    sed 's/\r$//' "$REPO/ramholetool/RamHoleTool.sh" > "$OUT/RamHoleTool.sh"
+    chmod +x "$OUT/RamHoleTool.sh"
+    LAUNCHERS="$LAUNCHERS RamHoleTool.sh"
+fi
 # Helper scripts the launchers look for in FastECU-R36S/
 for s in fastecu-transfer.sh r36s-settings.sh r36s-report.sh add-menu-entries.sh remove-old-transfer-entries.sh; do
     sed 's/\r$//' "$REPO/r36s/$s" > "$PKG/$s"
@@ -228,14 +258,20 @@ fi
 echo "$VERSION" > "$PKG/VERSION.txt"
 rm -f "$OUT/.owned-files" "$OUT/.packages"
 sudo rm -f "$CHROOT$GAMEPAD" "$CHROOT/tmp/fastecu-gamepad_mouse.cpp" "$CHROOT$VTKBD" "$CHROOT/tmp/fastecu-vtkbd.c"
+sudo rm -f "$CHROOT$PROGMAN" "$CHROOT/tmp/fastecu-progman.cpp"
 
 # ---------- zip ----------
-(cd "$OUT" && zip -qr9 "$DIST/$NAME.zip" $LAUNCHERS FastECU-R36S)
+# package.ini: every program with its files + sha256, for Program Manager
+COMMIT="$(git rev-parse --short HEAD)"
+[ -n "$(git status --porcelain --untracked-files=no)" ] && COMMIT="$COMMIT-dirty"
+bash "$REPO/r36s/make-package-ini.sh" "$OUT" "$COMMIT" || die "package.ini could not be made"
+(cd "$OUT" && zip -qr9 "$DIST/$NAME.zip" package.ini $LAUNCHERS FastECU-R36S)
 (cd "$DIST" && sha256sum "$NAME.zip" > "$NAME.zip.sha256")
 
 echo
 echo "Done: dist/$NAME.zip ($(du -h "$DIST/$NAME.zip" | cut -f1))"
 echo "      dist/$NAME.zip.sha256"
 echo "Upload both to a GitHub release."
+echo "Program Manager: copy dist/$NAME.zip to the top of a USB stick (any file name works)."
 echo "On a unit: unzip into the ports folder, then once: sh FastECU-R36S/add-menu-entries.sh"
 echo "(a unit that had the old transfer entries: also sh FastECU-R36S/remove-old-transfer-entries.sh)"
