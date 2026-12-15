@@ -10544,6 +10544,66 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
     // R36S: small menu bar like FastECU's own. File: Open log (CSV page only) / Quit, Edit (CSV page
     // only), Help: Controls. stack = the R36S window's pages (menus follow the page showing);
     // nullptr = a PC window holding one page: page 0 = CSV viewer, 1 = 2D / 3D.
+    // R36S: the menus of the CSV and 2D/3D desktops' menu bar. Help there lost its link to the bar:
+    // a click on its title did not close it and the D-pad could not move on from it (File and
+    // Edit were fine). This does both for every menu of that bar, the same way:
+    //  - a click on the title of the open menu closes it
+    //  - Left / Right (D-pad) closes it and opens the menu next to it (wraps round)
+    class R36SMenuTitleCloser : public QObject
+    {
+    public:
+        explicit R36SMenuTitleCloser(QMenuBar *b) : QObject(b), bar(b) {}
+    protected:
+        bool eventFilter(QObject *obj, QEvent *ev) override
+        {
+            if (!bar)
+                return false;
+            QMenu *menu = qobject_cast<QMenu *>(obj);
+            if (!menu)
+                return false;
+            if (ev->type() == QEvent::KeyPress)
+            {
+                const int key = static_cast<QKeyEvent *>(ev)->key();
+                if (key != Qt::Key_Left && key != Qt::Key_Right)
+                    return false;
+                QList<QAction *> menus;                 // the bar's menus that are shown, in order
+                for (QAction *a : bar->actions())
+                    if (a->menu() && a->isVisible() && a->isEnabled())
+                        menus << a;
+                const int at = menus.indexOf(menu->menuAction());
+                if (at < 0 || menus.size() < 2)
+                    return false;
+                QAction *next = menus.at((at + (key == Qt::Key_Right ? 1 : menus.size() - 1)) % menus.size());
+                menu->close();
+                QMenu *nextMenu = next->menu();
+                nextMenu->popup(bar->mapToGlobal(bar->actionGeometry(next).bottomLeft()));
+                for (QAction *a : nextMenu->actions())  // highlight its first item, as Qt does
+                    if (a->isVisible() && a->isEnabled() && !a->isSeparator())
+                    {
+                        nextMenu->setActiveAction(a);
+                        break;
+                    }
+                return true;
+            }
+            if (ev->type() != QEvent::MouseButtonPress)
+                return false;
+            QMouseEvent *me = static_cast<QMouseEvent *>(ev);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+            const QPoint g = me->globalPosition().toPoint();
+#else
+            const QPoint g = me->globalPos();
+#endif
+            if (menu->geometry().contains(g))
+                return false;                       // a click inside the menu: as usual
+            if (!bar->actionGeometry(menu->menuAction()).contains(bar->mapFromGlobal(g)))
+                return false;                       // somewhere else: Qt closes it as usual
+            menu->close();
+            return true;
+        }
+    private:
+        QPointer<QMenuBar> bar;
+    };
+ 
     static QMenuBar *r36sDeskMenuBar(QWidget *w, QStackedWidget *stack, int page)
     {
         QMenuBar *bar = new QMenuBar(w);
@@ -10622,6 +10682,9 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
                 m->r36s_safe_quit();
         });
         QObject::connect(controls, &QAction::triggered, controls, [w]() { r36sShowControls(w); });
+        R36SMenuTitleCloser *closer = new R36SMenuTitleCloser(bar);
+        for (QMenu *m : bar->findChildren<QMenu *>())
+            m->installEventFilter(closer);
         return bar;
     }
     
@@ -10852,6 +10915,15 @@ static QWidget *r36sGraphViewCreate(QWidget *parent)
             bool next = ke->key() == Qt::Key_Tab && !prev;
             if (!next && !prev)
                 return false;
+            // R36S: L1 / R1 with a menu open (File / Edit / Help ...) closes the menu and switches
+            // the desktop. Before, the open menu took L1 / R1 and moved its highlight instead.
+            for (int i = 0; i < 5; i++)
+            {
+                QMenu *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                if (!menu)
+                    break;
+                menu->close();
+            }
             if (QApplication::activeModalWidget() || QApplication::activePopupWidget())
                 return false;                       // dialog or open list: normal Tab
             int current = r36sDesktopIndexOf(QApplication::activeWindow());
