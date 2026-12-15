@@ -1,3 +1,5 @@
+// Modified for FastECU-R36S (R36S handheld running Arch R) by Victor, 2026.
+// See CHANGES-R36S.md for what changed. Original FastECU: https://github.com/miikasyvanen/fastecu-oem (GPLv3).
 #ifndef J2534_LINUX_H
 #define J2534_LINUX_H
 

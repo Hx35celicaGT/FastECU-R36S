@@ -1,3 +1,5 @@
+// Modified for FastECU-R36S (R36S handheld running Arch R) by Victor, 2026.
+// See CHANGES-R36S.md for what changed. Original FastECU: https://github.com/miikasyvanen/fastecu-oem (GPLv3).
 // This is an open source non-commercial project. Dear PVS-Studio, please check it.
 
 // PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
