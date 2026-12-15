@@ -186,7 +186,7 @@ void TmReportDialog::askZipKind()
 {
     lines << "";
     if (tuneReportOk && onR36s)
-        lines << "ECU read done. Unplug the OBD cable now: the USB-C port is needed to send the zip.";
+        lines << "ECU read done. Unplug the OBD cable now: the USB-C port is needed for the USB stick or the phone.";
     lines << QString("Send zip:  Zip = at most %1 MB for email (all ROMs, then the newest logs; the rest listed)")
                  .arg(ZIP_LIMIT / 1048576)
           << "           Full = everything";

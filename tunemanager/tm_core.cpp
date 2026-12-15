@@ -1290,3 +1290,78 @@ bool TmCore::receiveZip(const QString &zip, QString *carOut, QStringList *notes,
     }
     return true;
 }
+
+// ---------------------------------------------------------------- definitions zip (R36S, USB stick)
+
+// The "definitions/" folder at the top of a zip, as it is spelled in it ("" = none)
+static QString tmDefinitionsPrefix(const QList<TmZipEntry> &entries)
+{
+    for (const TmZipEntry &e : entries)
+    {
+        const QString n = QString(e.name).replace('\\', '/');
+        if (n.startsWith("definitions/", Qt::CaseInsensitive))
+            return n.left(12);
+    }
+    return QString();
+}
+
+bool TmCore::isDefinitionsZip(const QString &zip, int *xml, QString *err) const
+{
+    QList<TmZipEntry> entries;
+    if (!TmZip::list(zip, entries, err))
+        return false;
+    QString car;
+    tmZipCarPrefix(entries, zip, &car);
+    const QString prefix = tmDefinitionsPrefix(entries);
+    int n = 0;
+    if (car.isEmpty() && !prefix.isEmpty())
+        for (const TmZipEntry &e : entries)
+            if (!e.isDir() && e.name.startsWith(prefix) && e.name.endsWith(".xml", Qt::CaseInsensitive))
+                n++;
+    if (n == 0)
+    {
+        if (err) *err = QFileInfo(zip).fileName() + " is not a definitions zip (definitions/ with .xml files in it).";
+        return false;
+    }
+    if (xml) *xml = n;
+    return true;
+}
+
+bool TmCore::receiveDefinitions(const QString &zip, int *files, QString *err)
+{
+    if (!isDefinitionsZip(zip, nullptr, err))
+        return false;
+    QList<TmZipEntry> entries;
+    if (!TmZip::list(zip, entries, err))
+        return false;
+    // Unpack next to it first: the old folder is only replaced once everything unpacked fine
+    const QString tmp = m_root + "/.definitions-receiving";
+    QDir(tmp).removeRecursively();
+    QDir().mkpath(tmp);
+    if (!TmZip::extractAll(zip, tmp, tmDefinitionsPrefix(entries), err))
+    {
+        QDir(tmp).removeRecursively();
+        return false;
+    }
+    int n = 0;
+    QDirIterator it(tmp, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext())
+    {
+        it.next();
+        n++;
+    }
+    const QString dir = m_root + "/definitions";
+    if (QFileInfo::exists(dir) && recycle(dir).isEmpty())
+    {
+        QDir(tmp).removeRecursively();
+        if (err) *err = "Could not move the old definitions folder to the Recycle-Bin. Nothing was changed.";
+        return false;
+    }
+    if (!QFile::rename(tmp, dir))
+    {
+        if (err) *err = "Could not put the new definitions in place (" + tmp + "). The old ones are in the Recycle-Bin.";
+        return false;
+    }
+    if (files) *files = n;
+    return true;
+}

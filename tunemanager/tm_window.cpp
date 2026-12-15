@@ -614,14 +614,15 @@ void TmWindow::receiveZip()
         loadZip(f.first());
 }
 
-bool TmWindow::loadZip(const QString &zip)
+bool TmWindow::loadZip(const QString &zip, QWidget *boxParent)
 {
+    QWidget *box = boxParent ? boxParent : this;   // R36S USB: the questions show over Data Transfer
     QString car, err;
     int files = 0;
     QDateTime newest;
     if (!core->peekZip(zip, &car, &files, &newest, &err))
     {
-        QMessageBox::warning(this, "Receive zip", err);
+        QMessageBox::warning(box, "Receive zip", err);
         return false;
     }
     const bool exists = core->cars().contains(car);
@@ -636,13 +637,13 @@ bool TmWindow::loadZip(const QString &zip)
     if (active)
         q += "\n\n" + car + " is the active car: FastECU's settings for it are applied again.";
     q += "\n\nY (Enter) = Load it    B (Esc) = No";
-    QMessageBox ask(QMessageBox::Question, "Receive zip", q, QMessageBox::Yes | QMessageBox::No, this);
+    QMessageBox ask(QMessageBox::Question, "Receive zip", q, QMessageBox::Yes | QMessageBox::No, box);
     ask.setDefaultButton(QMessageBox::Yes);
     if (ask.exec() != QMessageBox::Yes)
         return false;
     if (active && !r36s && core->fastEcuRunning())
     {
-        QMessageBox::warning(this, "Receive zip", "FastECU is running. Close FastECU first, then receive.");
+        QMessageBox::warning(box, "Receive zip", "FastECU is running. Close FastECU first, then receive.");
         return false;
     }
     // The note editor must not save the old note over the new one
@@ -667,12 +668,12 @@ bool TmWindow::loadZip(const QString &zip)
     }
     if (!ok)
     {
-        QMessageBox::warning(this, "Receive zip", "Not loaded:\n" + err);
+        QMessageBox::warning(box, "Receive zip", "Not loaded:\n" + err);
         refresh(selectedCar());
         return false;
     }
     refresh(car);
-    QMessageBox::information(this, "Receive zip", car + " loaded from the zip." +
+    QMessageBox::information(box, "Receive zip", car + " loaded from the zip." +
                              (notes.isEmpty() ? QString() : "\n\n- " + notes.join("\n- ")));
     return true;
 }
@@ -702,6 +703,7 @@ void TmWindow::setTransferScript(const QString &script)
 void TmWindow::dataTransfer()
 {
     TmTransferDialog dlg(core, transferScript, [this]() { saveNotes(); }, this);
+    dlg.setLoader([this](const QString &zip, QWidget *p) { return loadZip(zip, p); });   // Receive zip from USB
     dlg.exec();
     if (dlg.changedFiles)
     {

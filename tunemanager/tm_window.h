@@ -70,7 +70,7 @@ private:
     // Send zip / Receive zip (PC buttons; on the R36S inside Data Transfer)
     void sendZip();
     void receiveZip();
-    bool loadZip(const QString &zip);       // asks, then the car becomes the zip
+    bool loadZip(const QString &zip, QWidget *boxParent = nullptr);   // asks, then the car becomes the zip
     void dataTransfer();                    // R36S
     void readEcu();                         // Read ECU screen (tm_report)
     void checkIncoming();                   // zips left by the R36S drive: ask to load them

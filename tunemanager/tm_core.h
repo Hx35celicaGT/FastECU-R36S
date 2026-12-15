@@ -135,6 +135,13 @@ public:
     QString incomingDir() const { return tmDir() + "/.incoming"; }   // zips from the R36S drive
     QStringList incomingZips() const;
     QString recycle(const QString &path) const;    // -> Recycle-Bin/<date>/<same path>; "" = failed
+    // ---- Definitions zip (R36S, USB stick): the common definitions, full replace ----
+    // A definitions zip has definitions/ at the top with .xml files in it, and no car.ini.
+    // *xml = how many .xml files; false + *err = not a definitions zip
+    bool isDefinitionsZip(const QString &zip, int *xml, QString *err) const;
+    // FastECU-Files/definitions becomes exactly the zip's definitions/; the old folder goes to the
+    // Recycle-Bin in one piece. Cars' own (Custom) definitions are not touched. *files = files put in
+    bool receiveDefinitions(const QString &zip, int *files, QString *err);
 
 private:
     QString m_root;
