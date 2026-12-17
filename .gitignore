@@ -72,4 +72,5 @@ tunemanager/build/
 __pycache__/
 *.bak
 ecureader/build/
-ramholetool/build/Recycle-Binramholetool/build/
+ramholetool/build/Recycle-Bin
+ramholetool/build/
